@@ -36,6 +36,9 @@ func NewNowhere(options *NowhereOption) (*Nowhere, error) {
 	if _, err := nwtransport.ParseNowhereMorphGrade(options.Grade); err != nil {
 		return nil, fmt.Errorf("nowhere %s: %w", options.Name(), err)
 	}
+	if _, err := nwtransport.ParseNowhereUDPMode(options.UDPMode); err != nil {
+		return nil, fmt.Errorf("nowhere %s: %w", options.Name(), err)
+	}
 	if err := validateNowhereInbound(options); err != nil {
 		return nil, fmt.Errorf("nowhere %s: %w", options.Name(), err)
 	}
@@ -59,6 +62,7 @@ func NewNowhere(options *NowhereOption) (*Nowhere, error) {
 			Morph:                nwtransport.ResolveNowhereMorph(options.Morph, true),
 			Cipher:               options.Cipher,
 			Grade:                options.Grade,
+			UDPMode:              options.UDPMode,
 		},
 	}, nil
 }

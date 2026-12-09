@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 
 	stdtls "crypto/tls"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/transport/nowhere/core/morph"
 	"github.com/metacubex/mihomo/transport/nowhere/core/qio"
 	"github.com/metacubex/mihomo/transport/nowhere/core/vector"
+	"github.com/metacubex/mihomo/transport/nowhere/core/wire"
 
 	"github.com/metacubex/tls"
 )
@@ -29,12 +31,13 @@ type Nowhere struct {
 	*Base
 	option *NowhereOption
 
-	client *vector.Client
+	client  *vector.Client
+	udpMode wire.UDPMode
 }
 
 // DialContext implements C.ProxyAdapter.
 func (n *Nowhere) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	target, err := n.destination(metadata)
+	target, err := nw3Destination(metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -45,16 +48,38 @@ func (n *Nowhere) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Co
 	return NewConn(conn, n), nil
 }
 
-// ListenPacketContext implements C.ProxyAdapter. Domain targets are passed to
-// the Portal unresolved: no local DNS resolution happens here. The vendored
-// Vector returns a datagram-oriented net.Conn (one Read/Write moves exactly one
-// datagram), which is what NewPacketConn expects.
+// ListenPacketContext implements C.ProxyAdapter. The two Nowhere 3.6 UDP wire
+// formats also differ in where the initial destination is resolved: socket mode
+// resolves it locally with ResolveUDP, while target mode passes the domain to
+// the Portal unresolved. The vendored Vector returns a datagram-oriented
+// net.Conn (one Read/Write moves exactly one datagram), which is what
+// NewPacketConn expects.
+//
+// Socket mode sends the address with every datagram (full-cone, one association
+// may talk to many destinations) while target mode binds the flow to the single
+// destination dialled here (legacy 3.5 shape).
 func (n *Nowhere) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
-	target, err := n.destination(metadata)
+	if metadata == nil {
+		return nil, errors.New("nowhere: nil destination metadata")
+	}
+	if n.udpMode == wire.UDPSocket {
+		// socket mode has no dial target to hand the Portal, and the read path
+		// reports the datagram source, so the first destination must be
+		// resolved locally instead.
+		if err := n.ResolveUDP(ctx, metadata); err != nil {
+			return nil, err
+		}
+		pc, err := n.client.OpenUDP(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return NewPacketConn(N.NewThreadSafePacketConn(newNw3SocketPacketConn(pc, metadata)), n), nil
+	}
+	target, err := nw3Destination(metadata)
 	if err != nil {
 		return nil, err
 	}
-	pc, err := n.client.OpenUDP(ctx, target)
+	pc, err := n.client.OpenUDPTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +128,98 @@ func (c *nw3UDPPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 
 var _ net.PacketConn = (*nw3UDPPacketConn)(nil)
 
+// nw3SocketBufferPool recycles the wire bodies socket mode moves in both
+// directions. A body is the address followed by the payload and the vendored
+// Vector drops anything longer than wire.MaxUDPPacket, so a smaller buffer
+// cannot be used on either side.
+var nw3SocketBufferPool = sync.Pool{
+	New: func() any { return new([wire.MaxUDPPacket]byte) },
+}
+
+// newNw3SocketPacketConn presents the vendored Vector's addressed datagram
+// socket (one Read/Write moves exactly one wire body, address included) as a
+// net.PacketConn.
+func newNw3SocketPacketConn(pc net.Conn, metadata *C.Metadata) *nw3SocketPacketConn {
+	fallbackTarget, _ := nw3Destination(metadata)
+	var fallbackIP netip.Addr
+	if metadata != nil {
+		fallbackIP = metadata.DstIP.Unmap()
+	}
+	return &nw3SocketPacketConn{Conn: pc, fallbackTarget: fallbackTarget, fallbackIP: fallbackIP}
+}
+
+// nw3SocketPacketConn is the Nowhere 3.6 socket-mode counterpart of
+// nw3UDPPacketConn. It is not bound to one destination: every datagram carries
+// its own address prefix, which is what makes the association full-cone. The
+// fallback values are snapshots so later metadata mutations cannot retarget a
+// packet or change the address reported for a domain reply.
+type nw3SocketPacketConn struct {
+	net.Conn
+	fallbackTarget nwtransport.Nw3Target
+	fallbackIP     netip.Addr
+}
+
+func (c *nw3SocketPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	var target nwtransport.Nw3Target
+	var err error
+	if addr == nil {
+		target = c.fallbackTarget
+	} else {
+		target, err = nwtransport.Nw3TargetFromAddr(addr)
+		if err != nil {
+			// A non-nil invalid address must never be routed to the initial
+			// target. Drop only this datagram and preserve the association.
+			return len(p), nil
+		}
+	}
+	bp := nw3SocketBufferPool.Get().(*[wire.MaxUDPPacket]byte)
+	defer nw3SocketBufferPool.Put(bp)
+	buf, err := wire.AppendTarget(bp[:0], target)
+	if err != nil {
+		return 0, err
+	}
+	if len(buf)+len(p) > wire.MaxUDPPacket {
+		// Nowhere 3 has no UDP fragmentation: an oversized datagram is dropped
+		// rather than failed, so the caller keeps its association.
+		return len(p), nil
+	}
+	buf = append(buf, p...)
+	if _, err := c.Conn.Write(buf); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *nw3SocketPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	bp := nw3SocketBufferPool.Get().(*[wire.MaxUDPPacket]byte)
+	defer nw3SocketBufferPool.Put(bp)
+	buf := bp[:]
+	for {
+		n, err := c.Conn.Read(buf)
+		if err != nil {
+			return 0, nil, err
+		}
+		target, offset, err := wire.DecodeTarget(buf[:n])
+		if err != nil {
+			// One malformed reply must not tear down Mihomo's UDP association.
+			continue
+		}
+		from, err := nwtransport.Nw3AddrFromTarget(target)
+		if err != nil {
+			// A domain source address has no address before resolution, and the
+			// receiving side needs a *net.UDPAddr to route the datagram back.
+			fallbackIP := c.fallbackIP
+			if !fallbackIP.IsValid() {
+				fallbackIP = netip.IPv4Unspecified()
+			}
+			from = net.UDPAddrFromAddrPort(netip.AddrPortFrom(fallbackIP, target.Port))
+		}
+		return copy(p, buf[offset:n]), from, nil
+	}
+}
+
+var _ net.PacketConn = (*nw3SocketPacketConn)(nil)
+
 // SupportUOT implements C.ProxyAdapter. The vendored Vector carries a UDP
 // association over the same carrier, so UoT is always available.
 func (n *Nowhere) SupportUOT() bool {
@@ -124,11 +241,11 @@ func (n *Nowhere) Close() error {
 	return nil
 }
 
-// destination converts Mihomo metadata to the typed Nowhere 3 target. A
+// nw3Destination converts Mihomo metadata to the typed Nowhere 3 target. A
 // non-IP-literal Host always wins over an already-resolved DstIP so the
 // original domain reaches the Portal as a Domain Target; the Portal resolves
 // it.
-func (n *Nowhere) destination(metadata *C.Metadata) (nwtransport.Nw3Target, error) {
+func nw3Destination(metadata *C.Metadata) (nwtransport.Nw3Target, error) {
 	if metadata == nil {
 		return nwtransport.Nw3Target{}, errors.New("nowhere: nil destination metadata")
 	}
@@ -165,6 +282,12 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 		return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
 	}
 	morphGrade, err := nwtransport.ParseNowhereMorphGrade(option.Grade)
+	if err != nil {
+		return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
+	}
+	// udp-mode is validated even when udp: false: the wire format is stated by
+	// the configuration, not by whether this profile happens to relay UDP.
+	udpMode, err := nwtransport.ParseNowhereUDPMode(option.UDPMode)
 	if err != nil {
 		return nil, fmt.Errorf("nowhere %s: %w", option.Name, err)
 	}
@@ -210,6 +333,7 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 		Morph:            morphEnabled,
 		MorphCipher:      morphCipher,
 		MorphGrade:       morphGrade,
+		UDPMode:          udpMode,
 		DatagramOverhead: datagramOverhead,
 	}
 	switch netName {
@@ -249,7 +373,7 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 		return nil, err
 	}
 
-	return &Nowhere{Base: base, option: &option, client: client}, nil
+	return &Nowhere{Base: base, option: &option, client: client, udpMode: udpMode}, nil
 }
 
 // validateNowhereOutbound rejects the Nowhere 2 outbound fields. Nowhere 3

@@ -52,7 +52,15 @@ func TestNowhereV3QUICCipherMismatchRejected(t *testing.T) {
 	}
 }
 
-// TestNowhereV3QUICForwardingCoreGrade runs Nowhere 3.5 QUIC endpoint pairs
+// TestNowhereV3QUICTargetUDPMode runs a QUIC pair with the legacy target UDP
+// wire mode selected explicitly on both ends; an omitted mode is socket.
+func TestNowhereV3QUICTargetUDPMode(t *testing.T) {
+	port := startNw3TestServerWithUDPMode(t, nwtransport.NowhereNetUDP, true, "", "", "target")
+	client := newNw3TestClientWithUDPMode(t, port, nwtransport.NowhereNetUDP, true, "", "", "target")
+	testNw3Forwarding(t, client)
+}
+
+// TestNowhereV3QUICForwardingCoreGrade runs Nowhere 3.6 QUIC endpoint pairs
 // using Core Morph with both ChaCha20-IETF and AES-128-CTR.
 func TestNowhereV3QUICForwardingCoreGrade(t *testing.T) {
 	for _, cipher := range []string{"chacha", "aes"} {
@@ -65,7 +73,11 @@ func TestNowhereV3QUICForwardingCoreGrade(t *testing.T) {
 }
 
 // TestNowhereV3QUICGradeMismatchRejected verifies that QUIC Morph peers with
-// mismatched grades (full vs core) cannot establish a session.
+// mismatched grades (full vs core) cannot carry a session. A grade mismatch is
+// not always fatal during the handshake — Core leaves short datagrams fully
+// masked, so the QUIC handshake can occasionally complete — but the first
+// 1-RTT datagram that both grades seal differently is undecodable, so the
+// observable contract is "no usable connection", not "dial fails".
 func TestNowhereV3QUICGradeMismatchRejected(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -85,9 +97,16 @@ func TestNowhereV3QUICGradeMismatchRejected(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 			defer cancel()
 			conn, err := client.DialContext(ctx, &C.Metadata{Host: "example.com", DstPort: 80})
-			if err == nil {
-				_ = conn.Close()
-				t.Fatalf("DialContext succeeded across QUIC %s grade mismatch", tc.name)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetDeadline(time.Now().Add(600 * time.Millisecond))
+			if _, err := conn.Write(make([]byte, 1024)); err != nil {
+				return
+			}
+			if _, err := conn.Read(make([]byte, 64)); err == nil {
+				t.Fatalf("read succeeded across QUIC %s grade mismatch", tc.name)
 			}
 		})
 	}

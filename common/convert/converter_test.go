@@ -366,14 +366,14 @@ func TestConvertsV2RayNowhere(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// TestConvertsV2RayNowhereNW3 covers Nowhere 3 / 3.5 share links including
+// TestConvertsV2RayNowhereNW3 covers Nowhere 3 / 3.6 share links including
 // net=tcp|udp, morph=0|1, grade=full|core, cipher=chacha|aes, sni, pin,
 // insecure, and literal-key first-value query semantics.
 func TestConvertsV2RayNowhereNW3(t *testing.T) {
 	const nw3Key = "0123456789abcdef0123456789abcdef"
 	const nw3Pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-	t.Run("full 3.5 udp core aes share link", func(t *testing.T) {
+	t.Run("full grade udp core aes share link", func(t *testing.T) {
 		link := "nowhere://" + nw3Key + "@example.com:2077?net=udp&morph=1&grade=core&cipher=aes&sni=edge.example.com&pin=" + nw3Pin + "#nw3-core-aes"
 		proxies, err := ConvertsV2Ray([]byte(link))
 		assert.NoError(t, err)
@@ -423,6 +423,32 @@ func TestConvertsV2RayNowhereNW3(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("udp mode socket and target", func(t *testing.T) {
+		// The share link spells the 3.6.1 UDP wire mode as udp=; the outbound
+		// option it converts into is udp-mode, because udp: is the boolean UDP
+		// switch. An omitted udp= leaves the option off so the default applies.
+		link := "nowhere://" + nw3Key + "@example.com:443?net=tcp&udp=target&udp=invalid#nw3-udp-target"
+		proxies, err := ConvertsV2Ray([]byte(link))
+		assert.NoError(t, err)
+		assert.Len(t, proxies, 1)
+		assert.Equal(t, true, proxies[0]["udp"])
+		assert.Equal(t, "target", proxies[0]["udp-mode"])
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+
+		proxies, err = ConvertsV2Ray([]byte("nowhere://" + nw3Key + "@example.com:443?udp=socket#nw3-udp-socket"))
+		assert.NoError(t, err)
+		assert.Len(t, proxies, 1)
+		assert.Equal(t, "socket", proxies[0]["udp-mode"])
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+
+		proxies, err = ConvertsV2Ray([]byte("nowhere://" + nw3Key + "@example.com:443#nw3-udp-default"))
+		assert.NoError(t, err)
+		assert.Len(t, proxies, 1)
+		assert.NotContains(t, proxies[0], "udp-mode")
+	})
+
 	t.Run("invalid nw3 links are rejected", func(t *testing.T) {
 		for _, bad := range []string{
 			// Non-32-hex key with nw3 net= or grade=
@@ -435,11 +461,17 @@ func TestConvertsV2RayNowhereNW3(t *testing.T) {
 			"nowhere://" + nw3Key + "@example.com:443?grade=#empty-grade",
 			// Invalid net
 			"nowhere://" + nw3Key + "@example.com:443?net=quic#bad-net",
+			// Invalid or empty udp mode
+			"nowhere://" + nw3Key + "@example.com:443?udp=#empty-udp",
+			"nowhere://" + nw3Key + "@example.com:443?udp=Target#bad-udp-mode",
+			"nowhere://" + nw3Key + "@example.com:443?morph=0&udp=SOCKET#bad-udp-mode-morph-off",
 			// Combining nw2 and nw3 params
 			"nowhere://" + nw3Key + "@example.com:443?up=tcp&down=tcp&cipher=aes#mixed",
 			"nowhere://" + nw3Key + "@example.com:443?up=tcp&down=tcp&grade=core#mixed-grade",
 			"nowhere://" + nw3Key + "@example.com:443?alpn=nw2&net=udp#mixed-alpn",
 			"nowhere://" + nw3Key + "@example.com:443?alpn=nw2&grade=core#mixed-alpn-grade",
+			"nowhere://" + nw3Key + "@example.com:443?up=tcp&down=tcp&udp=socket#mixed-udp",
+			"nowhere://" + nw3Key + "@example.com:443?alpn=nw2&udp=target#mixed-alpn-udp",
 			// Invalid pin
 			"nowhere://" + nw3Key + "@example.com:443?net=tcp&pin=nothex#bad-pin",
 		} {

@@ -112,17 +112,22 @@ type NowhereOption struct {
 	Net string `proxy:"net,omitempty"`
 
 	UDP bool `proxy:"udp,omitempty"`
+	// UDPMode selects the Nowhere 3.6 UDP wire format: "socket" (default,
+	// address on every datagram) or "target" (legacy 3.5 single-target
+	// association). The Nowhere 2 stack rejects it.
+	UDPMode string `proxy:"udp-mode,omitempty"`
 	// Morph enables the keyed socket transform below TLS/QUIC. YAML true/1
 	// enables it and false/0 disables it. There is no negotiation: the peer
 	// must use the same setting. An omitted value is off on Nowhere 2 and on
 	// on Nowhere 3.
 	Morph *bool `proxy:"morph,omitempty"`
-	// Cipher selects the Nowhere 3.5 Morph masking algorithm: "chacha" (default,
-	// ChaCha20-IETF) or "aes" (AES-128-CTR). Validated even when morph is false.
-	// The Nowhere 2 stack rejects it.
+	// Cipher selects the Nowhere 3.6 Morph masking algorithm: "aes" (default,
+	// AES-128-CTR) or "chacha" (ChaCha20-IETF). Validated even when morph is
+	// false. The Nowhere 2 stack rejects it.
 	Cipher string `proxy:"cipher,omitempty"`
-	// Grade selects the Nowhere 3.5 Morph masking grade: "full" (default) or
-	// "core". Validated even when morph is false. The Nowhere 2 stack rejects it.
+	// Grade selects the Nowhere 3.6 Morph masking grade: "core" (default) or
+	// "full". Validated even when morph is false. The Nowhere 2 stack rejects
+	// it.
 	Grade string `proxy:"grade,omitempty"`
 }
 
@@ -228,6 +233,9 @@ func newNowhereV2(option NowhereOption) (*NowhereV2, error) {
 	}
 	if option.Grade != "" {
 		return nil, fmt.Errorf("nowhere %s: grade is a Nowhere 3 option; remove it or omit alpn", option.Name)
+	}
+	if option.UDPMode != "" {
+		return nil, fmt.Errorf("nowhere %s: udp-mode is a Nowhere 3 option; remove it or omit alpn", option.Name)
 	}
 	morph := nowhere.ResolveNowhereMorph(option.Morph, false)
 	policy, err := nowhere.ResolveRoutePolicy(nowhere.RouteInputs{

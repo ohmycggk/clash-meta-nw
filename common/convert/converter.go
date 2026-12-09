@@ -12,6 +12,7 @@ import (
 
 	"github.com/metacubex/mihomo/log"
 	nowhereTransport "github.com/metacubex/mihomo/transport/nowhere"
+	"github.com/metacubex/mihomo/transport/nowhere/core/wire"
 )
 
 // ConvertsV2Ray convert V2Ray subscribe proxies data to mihomo proxies config
@@ -719,7 +720,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 		case "nowhere":
 			// Nowhere 3 (default for 32-hex keys or net=/grade=/cipher=/alpn=nw3):
-			//   nowhere://<32-hex-key>@host:port?net=tcp|udp&morph=0|1&grade=full|core&cipher=chacha|aes&sni=...&pin=...&insecure=0|1#name
+			//   nowhere://<32-hex-key>@host:port?net=tcp|udp&morph=0|1&grade=full|core&cipher=aes|chacha&udp=socket|target&sni=...&pin=...&insecure=0|1#name
 			// Nowhere 2 compatibility (up=/down=/mux=/pool=/ech=/fp= or alpn=nw2):
 			//   nowhere://<key>@host:port?up=tcp|udp&down=tcp|udp&mux=0|1&morph=0|1&sni=...&alpn=nw2&pool=0..256&insecure=0|1&ech=...#name
 			urlNowhere, err := url.Parse(line)
@@ -738,7 +739,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			query := urlNowhere.Query()
 			hasNW2 := hasLiteralNowhereQuery(urlNowhere.RawQuery, "up", "down", "mux", "pool", "ech", "fp")
-			hasNW3 := hasLiteralNowhereQuery(urlNowhere.RawQuery, "net", "cipher", "grade")
+			hasNW3 := hasLiteralNowhereQuery(urlNowhere.RawQuery, "net", "cipher", "grade", "udp")
 			alpnNW2 := false
 			alpnNW3 := false
 			if alpns, present := query["alpn"]; present {
@@ -760,7 +761,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 					log.Warnln("nowhere share-link: invalid Nowhere 3 shared key")
 					continue
 				}
-				q, err := parseNowhereNW3Query(urlNowhere.RawQuery, "net", "morph", "grade", "cipher", "sni", "pin", "insecure", "alpn")
+				q, err := parseNowhereNW3Query(urlNowhere.RawQuery, "net", "morph", "grade", "cipher", "udp", "sni", "pin", "insecure", "alpn")
 				if err != nil {
 					log.Warnln("nowhere share-link: invalid query encoding")
 					continue
@@ -803,6 +804,19 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 						continue
 					}
 					cipherName = parsedCipher.String()
+				}
+				udpMode := ""
+				if rawUDPMode, ok := q["udp"]; ok {
+					if rawUDPMode == "" {
+						log.Warnln("nowhere share-link: udp must be socket or target")
+						continue
+					}
+					parsedUDPMode, modeErr := wire.ParseUDPMode(rawUDPMode)
+					if modeErr != nil {
+						log.Warnln("nowhere share-link: udp must be socket or target")
+						continue
+					}
+					udpMode = parsedUDPMode.String()
 				}
 				var morphOpt *bool
 				if rawMorph, ok := q["morph"]; ok {
@@ -851,6 +865,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				}
 				if cipherName != "" {
 					nowhere["cipher"] = cipherName
+				}
+				if udpMode != "" {
+					nowhere["udp-mode"] = udpMode
 				}
 				if sni, ok := q["sni"]; ok && sni != "" && sni != "none" {
 					nowhere["sni"] = sni
@@ -1005,7 +1022,7 @@ func hasLiteralNowhereQuery(rawQuery string, names ...string) bool {
 	return false
 }
 
-// parseNowhereNW3Query mirrors Nowhere 3.5's literal-key first-value query
+// parseNowhereNW3Query mirrors Nowhere 3.6's literal-key first-value query
 // parser: keys match literally without percent-decoding, the first occurrence
 // of a recognized key wins (later duplicates are ignored even if malformed),
 // and recognized values are strictly percent-decoded as UTF-8.

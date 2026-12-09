@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -117,6 +118,13 @@ func startNw3TestServerWithCipher(t *testing.T, netName string, morph bool, ciph
 
 func startNw3TestServerWithOptions(t *testing.T, netName string, morph bool, cipher, grade string) int {
 	t.Helper()
+	return startNw3TestServerWithUDPMode(t, netName, morph, cipher, grade, "")
+}
+
+// startNw3TestServerWithUDPMode is startNw3TestServerWithOptions plus the
+// Nowhere 3.6 UDP wire mode. An empty mode means the 3.6 default, socket.
+func startNw3TestServerWithUDPMode(t *testing.T, netName string, morph bool, cipher, grade, udpMode string) int {
+	t.Helper()
 	server, err := nwlisten.New(LC.NowhereServer{
 		Enable:               true,
 		Listen:               "127.0.0.1:0",
@@ -128,6 +136,7 @@ func startNw3TestServerWithOptions(t *testing.T, netName string, morph bool, cip
 		Morph:                morph,
 		Cipher:               cipher,
 		Grade:                grade,
+		UDPMode:              udpMode,
 	}, inbound.NewListenConfig(), fakeTunnel{})
 	if err != nil {
 		t.Fatalf("nowhere.New: %v", err)
@@ -161,14 +170,22 @@ func newNw3TestClientWithCipher(t *testing.T, port int, netName string, morph bo
 
 func newNw3TestClientWithOptions(t *testing.T, port int, netName string, morph bool, cipher, grade string) *outbound.Nowhere {
 	t.Helper()
+	return newNw3TestClientWithUDPMode(t, port, netName, morph, cipher, grade, "")
+}
+
+// newNw3TestClientWithUDPMode is newNw3TestClientWithOptions plus the Nowhere
+// 3.6 UDP wire mode. An empty mode means the 3.6 default, socket.
+func newNw3TestClientWithUDPMode(t *testing.T, port int, netName string, morph bool, cipher, grade, udpMode string) *outbound.Nowhere {
+	t.Helper()
 	client, err := outbound.NewNowhere(outbound.NowhereOption{
 		Name: "nowhere-nw3-test-client", Server: "127.0.0.1", Port: port,
 		Password: testNw3Password, SkipCertVerify: true,
-		Net:    netName,
-		Morph:  &morph,
-		Cipher: cipher,
-		Grade:  grade,
-		UDP:    true,
+		Net:     netName,
+		Morph:   &morph,
+		Cipher:  cipher,
+		Grade:   grade,
+		UDPMode: udpMode,
+		UDP:     true,
 	})
 	if err != nil {
 		t.Fatalf("outbound.NewNowhere: %v", err)
@@ -203,7 +220,9 @@ func testNw3Forwarding(t *testing.T, client *outbound.Nowhere) {
 		t.Fatalf("tcp echo = %q, want %q", buf, payload)
 	}
 
-	pc, err := client.ListenPacketContext(ctx, &C.Metadata{Host: "example.com", DstPort: 80})
+	// Socket mode resolves the metadata destination before opening the
+	// association; use an IP literal so the test never needs DNS.
+	pc, err := client.ListenPacketContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: 80})
 	if err != nil {
 		t.Fatalf("ListenPacketContext: %v", err)
 	}
@@ -221,6 +240,63 @@ func testNw3Forwarding(t *testing.T, client *outbound.Nowhere) {
 	}
 	if string(udpBuf[:n]) != string(udpPayload) {
 		t.Fatalf("udp echo = %q, want %q", udpBuf[:n], udpPayload)
+	}
+}
+
+// TestNowhereV3UDPWireModes runs the endpoint pair once per Nowhere 3.6 UDP
+// wire mode. Socket mode is the 3.6 default; target mode only communicates
+// with another 3.5-era peer, and the two are mutually exclusive on the wire.
+func TestNowhereV3UDPWireModes(t *testing.T) {
+	for _, udpMode := range []string{"socket", "target"} {
+		t.Run(udpMode, func(t *testing.T) {
+			port := startNw3TestServerWithUDPMode(t, nwtransport.NowhereNetTCP, true, "", "", udpMode)
+			client := newNw3TestClientWithUDPMode(t, port, nwtransport.NowhereNetTCP, true, "", "", udpMode)
+			testNw3Forwarding(t, client)
+		})
+	}
+}
+
+// TestNowhereV3SocketUDPFullCone verifies that socket mode keeps one
+// association for every destination: a single packet connection talks to
+// several targets and every answer carries its own source address back.
+func TestNowhereV3SocketUDPFullCone(t *testing.T) {
+	port := startNw3TestServerWithUDPMode(t, nwtransport.NowhereNetTCP, true, "", "", "socket")
+	client := newNw3TestClientWithUDPMode(t, port, nwtransport.NowhereNetTCP, true, "", "", "socket")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pc, err := client.ListenPacketContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: 80})
+	if err != nil {
+		t.Fatalf("ListenPacketContext: %v", err)
+	}
+	defer func() { _ = pc.Close() }()
+	_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+
+	destinations := []netip.AddrPort{
+		netip.MustParseAddrPort("127.0.0.1:80"),
+		netip.MustParseAddrPort("127.0.0.1:5353"),
+		netip.MustParseAddrPort("[2001:db8::7]:443"),
+	}
+	for i, destination := range destinations {
+		payload := []byte("socket datagram " + strconv.Itoa(i))
+		if _, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(destination)); err != nil {
+			t.Fatalf("WriteTo(%s): %v", destination, err)
+		}
+		buf := make([]byte, len(payload)+1)
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom(%s): %v", destination, err)
+		}
+		if string(buf[:n]) != string(payload) {
+			t.Fatalf("echo for %s = %q, want %q", destination, buf[:n], payload)
+		}
+		udpAddr, ok := addr.(*net.UDPAddr)
+		if !ok {
+			t.Fatalf("answer address for %s = %T, want *net.UDPAddr", destination, addr)
+		}
+		if got := udpAddr.AddrPort(); got != destination {
+			t.Fatalf("answer address for %s = %s, want the per-packet target", destination, got)
+		}
 	}
 }
 
@@ -271,7 +347,7 @@ func TestParseNowhereMorphCipher(t *testing.T) {
 		raw  string
 		want string
 	}{
-		{"", "chacha"},
+		{"", "aes"},
 		{"chacha", "chacha"},
 		{"aes", "aes"},
 	} {
@@ -290,7 +366,7 @@ func TestParseNowhereMorphCipher(t *testing.T) {
 	}
 }
 
-// TestNowhereV3TCPForwardingCoreGrade runs Nowhere 3.5 TCP endpoint pairs using
+// TestNowhereV3TCPForwardingCoreGrade runs Nowhere 3.6 TCP endpoint pairs using
 // Core Morph with both ChaCha20-IETF and AES-128-CTR.
 func TestNowhereV3TCPForwardingCoreGrade(t *testing.T) {
 	for _, cipher := range []string{"chacha", "aes"} {
@@ -337,7 +413,7 @@ func TestParseNowhereMorphGrade(t *testing.T) {
 		raw  string
 		want string
 	}{
-		{"", "full"},
+		{"", "core"},
 		{"full", "full"},
 		{"core", "core"},
 	} {

@@ -3,7 +3,9 @@ package nowhere
 import (
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
 
 	"github.com/metacubex/mihomo/transport/nowhere/core/morph"
 	nw2wire "github.com/metacubex/mihomo/transport/nowhere/core/nw2/wire"
@@ -71,22 +73,22 @@ const NowhereALPN = wire.ALPN
 // datagram budget keeps fragmented UDP payloads inside the path MTU.
 const NowhereMorphDatagramOverhead = 12
 
-// ParseNowhereMorphCipher resolves the Nowhere 3.5 Morph cipher option. An
-// empty string selects the default ChaCha20-IETF cipher; any non-empty value
-// must be strictly "chacha" or "aes" (case-sensitive).
+// ParseNowhereMorphCipher resolves the Nowhere 3.6 Morph cipher option. An
+// empty string selects the default AES-128-CTR cipher; any non-empty value must
+// be strictly "chacha" or "aes" (case-sensitive).
 func ParseNowhereMorphCipher(raw string) (morph.Cipher, error) {
 	if raw == "" {
-		return morph.CipherChaCha, nil
+		return morph.CipherAES, nil
 	}
 	return morph.ParseCipher(raw)
 }
 
-// ParseNowhereMorphGrade resolves the Nowhere 3.5 Morph grade option. An empty
-// string selects the default Full Morph grade; any non-empty value must be
+// ParseNowhereMorphGrade resolves the Nowhere 3.6 Morph grade option. An empty
+// string selects the default Core Morph grade; any non-empty value must be
 // strictly "full" or "core" (case-sensitive).
 func ParseNowhereMorphGrade(raw string) (morph.Grade, error) {
 	if raw == "" {
-		return morph.GradeFull, nil
+		return morph.GradeCore, nil
 	}
 	return morph.ParseGrade(raw)
 }
@@ -101,6 +103,23 @@ func ValidateNowhereServiceKey(key string) error {
 // Nw3Target is a Nowhere 3 destination. Port zero is invalid.
 type Nw3Target = wire.Target
 
+// Nw3UDPMode selects the request shape for a Nowhere 3 UDP Flow.
+type Nw3UDPMode = wire.UDPMode
+
+// ParseNowhereUDPMode resolves the Nowhere 3.6 udp-mode option. An empty string
+// selects the default socket mode; any non-empty value must be strictly
+// "socket" or "target" (case-sensitive).
+func ParseNowhereUDPMode(raw string) (wire.UDPMode, error) {
+	if raw == "" {
+		return wire.UDPSocket, nil
+	}
+	mode, err := wire.ParseUDPMode(raw)
+	if err != nil {
+		return 0, fmt.Errorf("nowhere: %w", err)
+	}
+	return mode, nil
+}
+
 // NewNw3IPTarget constructs an IP target. IPv4-mapped IPv6 addresses are
 // rejected.
 func NewNw3IPTarget(addr netip.Addr, port uint16) (Nw3Target, error) {
@@ -112,16 +131,59 @@ func NewNw3DomainTarget(host string, port uint16) (Nw3Target, error) {
 	return wire.NewDomainTarget(host, port)
 }
 
-// Nw3MorphKeys derives the Nowhere 3 Morph keys using the default ChaCha20-IETF
-// cipher. The nw2 and nw3 key schedules are different, so the nw2 helper must
-// not be reused here.
+// Nw3TargetFromAddr converts a host-stack address into a Nowhere 3 target.
+// IPv4-mapped IPv6 addresses are unmapped and IPv6 zones dropped, because the
+// nw3 wire target carries an address and a port only.
+func Nw3TargetFromAddr(addr net.Addr) (Nw3Target, error) {
+	if addr == nil {
+		return Nw3Target{}, errNowhereAddr("<nil>")
+	}
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a == nil || a.Port <= 0 || a.Port > 65535 {
+			return Nw3Target{}, errNowhereAddr("<nil>")
+		}
+		return NewNw3IPTarget(a.AddrPort().Addr().Unmap().WithZone(""), uint16(a.Port))
+	case *net.TCPAddr:
+		if a == nil || a.Port <= 0 || a.Port > 65535 {
+			return Nw3Target{}, errNowhereAddr("<nil>")
+		}
+		return NewNw3IPTarget(a.AddrPort().Addr().Unmap().WithZone(""), uint16(a.Port))
+	}
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return Nw3Target{}, errNowhereAddr(addr.String())
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return Nw3Target{}, errNowhereAddr(addr.String())
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return NewNw3IPTarget(ip.Unmap().WithZone(""), uint16(n))
+	}
+	return NewNw3DomainTarget(host, uint16(n))
+}
+
+// Nw3AddrFromTarget converts an IP target into a host-stack UDP address. A
+// domain target has no address before resolution, so the caller decides the
+// fallback.
+func Nw3AddrFromTarget(t Nw3Target) (net.Addr, error) {
+	if !t.IsIP() {
+		return nil, errNowhereAddr(t.HostPort())
+	}
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(t.Addr.Unmap().WithZone(""), t.Port)), nil
+}
+
+// Nw3MorphKeys derives the Nowhere 3 Morph keys using the default AES-128-CTR
+// cipher and the default Core Morph grade. The nw2 and nw3 key schedules are
+// different, so the nw2 helper must not be reused here.
 func Nw3MorphKeys(password string) *morph.Keys {
 	keys := morph.Derive([]byte(password))
 	return &keys
 }
 
-// Nw3MorphKeysWithCipher derives the Nowhere 3.5 Morph keys for the selected
-// cipher (ChaCha20-IETF or AES-128-CTR) using the default Full Morph grade.
+// Nw3MorphKeysWithCipher derives the Nowhere 3.6 Morph keys for the selected
+// cipher (ChaCha20-IETF or AES-128-CTR) using the default Core Morph grade.
 func Nw3MorphKeysWithCipher(password string, cipher morph.Cipher) (*morph.Keys, error) {
 	keys, err := morph.DeriveWithCipher([]byte(password), cipher)
 	if err != nil {
@@ -130,7 +192,7 @@ func Nw3MorphKeysWithCipher(password string, cipher morph.Cipher) (*morph.Keys, 
 	return &keys, nil
 }
 
-// Nw3MorphKeysWithOptions derives the Nowhere 3.5 Morph keys for the selected
+// Nw3MorphKeysWithOptions derives the Nowhere 3.6 Morph keys for the selected
 // cipher (ChaCha20-IETF or AES-128-CTR) and masking grade (full or core).
 func Nw3MorphKeysWithOptions(password string, cipher morph.Cipher, grade morph.Grade) (*morph.Keys, error) {
 	keys, err := morph.DeriveWithOptions([]byte(password), cipher, grade)
@@ -174,4 +236,8 @@ func errNowhereALPNName(name string) error {
 
 func errNowhereNet(raw string) error {
 	return fmt.Errorf("nowhere: net must be %s or %s, got %q", NowhereNetTCP, NowhereNetUDP, raw)
+}
+
+func errNowhereAddr(raw string) error {
+	return fmt.Errorf("nowhere: cannot use %q as a udp address", raw)
 }

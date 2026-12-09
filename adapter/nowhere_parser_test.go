@@ -120,7 +120,7 @@ func TestParseNowhereProxy(t *testing.T) {
 		t.Fatal("ParseProxy accepted net quic")
 	}
 
-	// Nowhere 3.5 Morph Cipher & Grade extensions: chacha/aes and full/core are
+	// Nowhere 3.6 Morph Cipher & Grade extensions: aes/chacha and core/full are
 	// valid; invalid values are rejected even when morph is disabled; nw2 rejects
 	// both cipher and grade.
 	for _, cipher := range []string{"chacha", "aes"} {
@@ -136,7 +136,38 @@ func TestParseNowhereProxy(t *testing.T) {
 			}
 		}
 	}
+	// Nowhere 3.6 UDP wire mode: socket is the default, target is the explicit
+	// 3.5.0 fallback, and both are accepted regardless of morph or udp.
+	for _, udpMode := range []string{"socket", "target"} {
+		for _, netName := range []string{"tcp", "udp"} {
+			for _, morph := range []bool{true, false} {
+				if _, err := ParseProxy(map[string]any{
+					"type": "nowhere", "name": "nw-" + netName + "-" + udpMode, "server": "example.com",
+					"port": 2077, "password": "0123456789abcdef0123456789abcdef",
+					"net": netName, "morph": morph, "udp-mode": udpMode, "udp": true,
+				}); err != nil {
+					t.Fatalf("ParseProxy(%s, %s, morph=%v): %v", netName, udpMode, morph, err)
+				}
+			}
+		}
+	}
 	for _, bad := range []map[string]any{
+		{
+			"type": "nowhere", "name": "nw-bad-udp-mode", "server": "example.com",
+			"port": 2077, "password": "0123456789abcdef0123456789abcdef", "udp-mode": "Socket",
+		},
+		{
+			"type": "nowhere", "name": "nw-bad-udp-mode-morph-off", "server": "example.com",
+			"port": 2077, "password": "0123456789abcdef0123456789abcdef", "morph": false, "udp-mode": "sock",
+		},
+		{
+			"type": "nowhere", "name": "nw-bad-udp-mode-udp-off", "server": "example.com",
+			"port": 2077, "password": "0123456789abcdef0123456789abcdef", "udp": false, "udp-mode": "udp",
+		},
+		{
+			"type": "nowhere", "name": "nw2-udp-mode", "server": "example.com",
+			"port": 2077, "password": "secret", "alpn": []string{"nw2"}, "udp-mode": "target",
+		},
 		{
 			"type": "nowhere", "name": "nw-bad-cipher", "server": "example.com",
 			"port": 2077, "password": "0123456789abcdef0123456789abcdef", "cipher": "AES",

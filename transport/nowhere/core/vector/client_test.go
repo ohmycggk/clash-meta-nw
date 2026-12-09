@@ -209,7 +209,7 @@ func TestOpenUDPRequiresDatagramSupport(t *testing.T) {
 	client := newTestVectorClient(t, func(context.Context) (qio.Conn, error) {
 		return conn, nil
 	})
-	if _, err := client.OpenUDP(context.Background(), wire.Target{}); err == nil {
+	if _, err := client.OpenUDP(context.Background()); err == nil {
 		t.Fatal("OpenUDP accepted a connection without DATAGRAM support")
 	}
 	if got := len(conn.snapshot()); got != 0 {

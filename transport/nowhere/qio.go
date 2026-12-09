@@ -120,12 +120,26 @@ func (c *QIOConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 func (c *QIOConn) SendDatagram(b []byte) error {
-	err := c.conn.SendDatagram(b)
-	var tooLarge *quic.DatagramTooLargeError
-	if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
-		c.maxData.Store(tooLarge.MaxDatagramPayloadSize)
+	maxSize, err := mapDatagramSendError(c.conn.SendDatagram(b))
+	if maxSize > 0 {
+		c.maxData.Store(maxSize)
 	}
 	return err
+}
+
+// mapDatagramSendError translates quic-go's DatagramTooLargeError into the
+// sentinel the nw3 datagram layer understands and reports the payload limit
+// the path can carry (0 for unrelated errors). The nw3 layer drops an oversize
+// packet without failing the flow, so it must not see a quic-internal type.
+func mapDatagramSendError(err error) (int64, error) {
+	var tooLarge *quic.DatagramTooLargeError
+	if errors.As(err, &tooLarge) {
+		if tooLarge.MaxDatagramPayloadSize > 0 {
+			return tooLarge.MaxDatagramPayloadSize, wire.ErrDatagramTooLarge
+		}
+		return 0, wire.ErrDatagramTooLarge
+	}
+	return 0, err
 }
 
 func (c *QIOConn) MaxDatagramSize() int {
@@ -349,7 +363,7 @@ func ListenNowhereQUIC(ctx context.Context, packetConn net.PacketConn, tlsConfig
 // opening any stream at all, so the bound must be positive.
 const nowhereV3MaxIncomingStreams = (1 << 32) - 1
 
-// nowhereV3QUICConfig builds the Nowhere 3.5 QUIC transport config from the
+// nowhereV3QUICConfig builds the Nowhere 3.6 QUIC transport config from the
 // active runtime memory profile and idle timeout. 0-RTT stays off because the
 // vendored stack binds the TLS exporter of a completed handshake into every
 // authentication frame.

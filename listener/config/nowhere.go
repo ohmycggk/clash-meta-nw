@@ -89,12 +89,16 @@ type NowhereServer struct {
 	// option layer resolves the per-stack default (off for Nowhere 2, on for
 	// Nowhere 3).
 	Morph bool `yaml:"morph" json:"morph,omitempty"`
-	// Cipher selects the Nowhere 3.5 Morph cipher ("chacha" default or "aes").
+	// Cipher selects the Nowhere 3.6 Morph cipher ("aes" default or "chacha").
 	// Validated even when Morph is false.
 	Cipher string `yaml:"cipher" json:"cipher,omitempty"`
-	// Grade selects the Nowhere 3.5 Morph masking grade ("full" default or
-	// "core"). Validated even when Morph is false.
+	// Grade selects the Nowhere 3.6 Morph masking grade ("core" default or
+	// "full"). Validated even when Morph is false.
 	Grade string `yaml:"grade" json:"grade,omitempty"`
+	// UDPMode selects the Nowhere 3.6 UDP wire format: "socket" (default,
+	// address on every datagram) or "target" (legacy 3.5 single-target).
+	// Validated even when no UDP flow arrives.
+	UDPMode string `yaml:"udp-mode" json:"udp-mode,omitempty"`
 }
 
 func (n NowhereServer) String() string {
@@ -125,12 +129,16 @@ type NowhereEgress struct {
 	// Morph enables the Nowhere 3 keyed transform below the carrier towards the
 	// Portal.
 	Morph bool `yaml:"morph" json:"morph,omitempty"`
-	// Cipher selects the Nowhere 3.5 Morph cipher ("chacha" default or "aes").
+	// Cipher selects the Nowhere 3.6 Morph cipher ("aes" default or "chacha").
 	// Validated even when Morph is false.
 	Cipher string `yaml:"cipher" json:"cipher,omitempty"`
-	// Grade selects the Nowhere 3.5 Morph masking grade ("full" default or
-	// "core"). Validated even when Morph is false.
+	// Grade selects the Nowhere 3.6 Morph masking grade ("core" default or
+	// "full"). Validated even when Morph is false.
 	Grade string `yaml:"grade" json:"grade,omitempty"`
+	// UDPMode selects the Nowhere 3.6 UDP wire format: "socket" (default,
+	// address on every datagram) or "target" (legacy 3.5 single-target).
+	// Validated even when no UDP flow arrives.
+	UDPMode string `yaml:"udp-mode" json:"udp-mode,omitempty"`
 }
 
 func (n NowhereEgress) String() string {

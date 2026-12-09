@@ -2,6 +2,8 @@ package nowhere
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
@@ -225,5 +227,64 @@ func TestNW3MorphPacketDialerClosesSocketOnWrapError(t *testing.T) {
 	}
 	if !tracked.closed {
 		t.Fatal("inner PacketConn was leaked when morph.WrapPacketConn failed")
+	}
+}
+
+// TestMapDatagramSendError pins the quic-to-wire error translation the socket
+// UDP path depends on: an oversize DATAGRAM must surface as the sentinel the
+// nw3 datagram layer drops on, and must carry the path's payload limit when
+// quic-go reports one.
+func TestMapDatagramSendError(t *testing.T) {
+	plain := errors.New("connection closed")
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantSize int64
+		wantErr  error
+	}{
+		{"nil", nil, 0, nil},
+		{"unrelated", plain, 0, plain},
+		{"wrapped unrelated", fmt.Errorf("send: %w", plain), 0, plain},
+		{"too large", &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 512}, 512, wire.ErrDatagramTooLarge},
+		{"wrapped too large", fmt.Errorf("send: %w", &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 900}), 900, wire.ErrDatagramTooLarge},
+		{"too large without limit", &quic.DatagramTooLargeError{}, 0, wire.ErrDatagramTooLarge},
+		{"too large with negative limit", &quic.DatagramTooLargeError{MaxDatagramPayloadSize: -1}, 0, wire.ErrDatagramTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size, err := mapDatagramSendError(tc.err)
+			if size != tc.wantSize {
+				t.Fatalf("size = %d, want %d", size, tc.wantSize)
+			}
+			if tc.wantErr != nil {
+				if err != wire.ErrDatagramTooLarge && !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestQIOConnMaxDatagramSize checks the advertised DATAGRAM payload limit: no
+// negotiation means zero, and a path limit smaller than the pinned default
+// lowers the advertised size.
+func TestQIOConnMaxDatagramSize(t *testing.T) {
+	if got := (&QIOConn{}).MaxDatagramSize(); got != 0 {
+		t.Fatalf("MaxDatagramSize without DATAGRAM negotiation = %d, want 0", got)
+	}
+	conn := &QIOConn{datagrams: true}
+	if got := conn.MaxDatagramSize(); got != NowhereV3MaxDatagramSize {
+		t.Fatalf("MaxDatagramSize = %d, want %d", got, NowhereV3MaxDatagramSize)
+	}
+	conn.maxData.Store(800)
+	if got := conn.MaxDatagramSize(); got != 800 {
+		t.Fatalf("MaxDatagramSize with lowered limit = %d, want 800", got)
+	}
+	conn.maxData.Store(NowhereV3MaxDatagramSize + 1)
+	if got := conn.MaxDatagramSize(); got != NowhereV3MaxDatagramSize {
+		t.Fatalf("MaxDatagramSize above the pinned default = %d, want %d", got, NowhereV3MaxDatagramSize)
 	}
 }

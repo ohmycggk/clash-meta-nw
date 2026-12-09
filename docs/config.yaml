@@ -1756,7 +1756,7 @@ proxies: # socks5
     # min-streams: 5 # Minimum multiplexed streams in a connection before opening a new connection. Conflict with max-streams.
     # max-streams: 0 # Maximum multiplexed streams in a connection before opening a new connection. Conflict with max-connections and min-streams.
 
-  # nowhere（Nowhere 3，默认；省略 alpn 即 nw3）
+  # nowhere（Nowhere 3.6.1，默认；省略 alpn 即 nw3）
   # 每个端点只使用一种传输（net），固定 TLS 1.3 + ALPN nw3，无多路复用：
   # 每条业务流独占一个 session，因此 up/down、mux、pool、预热与 uTLS/ECH 字段全部不允许填写。
   - name: nowhere
@@ -1774,8 +1774,24 @@ proxies: # socks5
     # congestion-controller: bbr
     # cwnd: 32
     # morph: true # Nowhere 3 默认为开启；对端必须同样开启
-    # grade: full # Nowhere 3.5 Morph 伪装等级：full（默认，全量伪装）或 core（仅伪装 TLS 记录头及 QUIC 关键首尾区间）；两端必须一致，morph 关闭时也会校验合法性
-    # cipher: chacha # Nowhere 3.5 Morph 加密算法：chacha（默认，ChaCha20-IETF）或 aes（AES-128-CTR）；两端必须一致，morph 关闭时也会校验合法性
+    # grade: core # Nowhere 3.6 Morph 伪装等级：core（默认，仅伪装 TLS 记录头及 QUIC 关键首尾区间）或 full（全量伪装）；两端必须一致，morph 关闭时也会校验合法性
+    # cipher: aes # Nowhere 3.6 Morph 加密算法：aes（默认，AES-128-CTR）或 chacha（ChaCha20-IETF）；两端必须一致，morph 关闭时也会校验合法性
+    # udp-mode: socket # Nowhere 3.6 UDP 线格式：socket（默认，单个关联，每个报文自带目的地地址，即 full-cone）或 target（3.5.0 旧格式，一个关联只对应一个目的地）；两端必须一致，udp: false 时也会校验合法性
+    #
+    # 以上四个字段全部省略即为 Nowhere 3.6.1 原生配置（morph 默认开启、core + aes + socket）。
+    # 协议没有协商：连接 3.5.0 服务端必须显式回退，否则握手在 Prelude/QUIC 阶段被静默丢弃，
+    # 并触发对端的重放保护与连接速率限制。
+    #   3.5.0 默认 Morph：  grade: full + cipher: chacha + udp-mode: target
+    #   3.5.0 自定义 Morph：只加 udp-mode: target，grade/cipher 按对端实际配置填写
+    # 分享链接写法：nowhere://<32-hex>@host:443?net=tcp&grade=full&cipher=chacha&udp=target#legacy-350
+    #
+    # 不匹配时的表现（没有线上协商，只能两端配置一致）：
+    #   - 3.6.1 服务端 + 省略字段：正常。
+    #   - 3.5.0 服务端 + 省略字段：Prelude/QUIC 阶段被静默丢弃，并触发重放保护与连接限速。
+    #   - 只有 udp-mode 一致而 grade/cipher 不一致：Morph 层无法解开，连接不可用。
+    #   - 只有一端是 socket：TCP 正常；UDP 会因请求帧/包头不匹配导致建流超时（客户端 socket → 服务端 target），
+    #     或因帧失步断流（TCP 下客户端 target → 服务端 socket），或因正文丢弃（QUIC 下客户端 target → 服务端 socket）。
+    #   - 单包超过 65535 字节或目标无法编码：出站丢弃该包但不中断关联，入站静默丢包。
 
   # nowhere（Nowhere 2 兼容；必须显式 alpn: [nw2]）
   # up/down、mux、pool、预热、uTLS 与 ECH 只在这条路径有效。
@@ -2441,7 +2457,7 @@ listeners:
     #    - h3
     #  max-udp-relay-packet-size: 1500
 
-  # Nowhere 3 入站（默认；省略 alpn 即 nw3）：只提供一种传输，固定 TLS 1.3 + ALPN nw3。
+  # Nowhere 3.6.1 入站（默认；省略 alpn 即 nw3）：只提供一种传输，固定 TLS 1.3 + ALPN nw3。
   # 不支持 next 链式转发与 ECH（这些字段需要 alpn: [nw2]）。
   # 省略 certificate/private-key 时每次启动生成内存自签证书（客户端使用 skip-cert-verify 或 pin 校验）。
   # 任意一种 net 都可再加 egress: true 把该 Portal 变成出口桥：它接受多个 nowhere-egress
@@ -2466,8 +2482,11 @@ listeners:
     # congestion-controller: bbr
     # cwnd: 32
     # morph: true # Nowhere 3 默认为开启；对端必须同样开启
-    # grade: full # Nowhere 3.5 Morph 伪装等级：full（默认，全量伪装）或 core（仅伪装 TLS 记录头及 QUIC 关键首尾区间）；两端必须一致，morph 关闭时也会校验合法性
-    # cipher: chacha # Nowhere 3.5 Morph 加密算法：chacha（默认，ChaCha20-IETF）或 aes（AES-128-CTR）；两端必须一致，morph 关闭时也会校验合法性
+    # grade: core # Nowhere 3.6 Morph 伪装等级：core（默认）或 full；两端必须一致，morph 关闭时也会校验合法性
+    # cipher: aes # Nowhere 3.6 Morph 加密算法：aes（默认，AES-128-CTR）或 chacha；两端必须一致，morph 关闭时也会校验合法性
+    # udp-mode: socket # Nowhere 3.6 UDP 线格式：socket（默认，每个报文自带目的地地址）或 target（3.5.0 旧格式）；两端必须一致
+    # 省略以上全部字段即为 Nowhere 3.6.1 原生配置；服务 3.5.0 客户端时须按客户端配置填写
+    # grade/cipher，并设置 udp-mode: target（3.5.0 默认 Morph 为 full + chacha）。
 
   # Nowhere 2 入站兼容：必须显式 alpn: [nw2]。next 链式转发与 ECH 只在这条路径有效。
   # 填写 next 后将全部入站流量转发至下一个 Nowhere Portal，并跳过 mihomo 的路由/规则
@@ -2507,7 +2526,7 @@ listeners:
     #    pin: <leaf cert sha256 hex> # 下一跳 Portal 叶子证书的 SHA-256 十六进制 pin 校验，优先于 sni/证书链校验；none 等价于省略
     #    morph: true # 省略时继承监听器 morph；密钥由 next.password 派生
 
-  # nowhere-egress（Nowhere 3 出口客户端）：自身不监听任何端口，它通过 QUIC 或 TLS 连接一个
+  # nowhere-egress（Nowhere 3.6.1 出口客户端）：自身不监听任何端口，它通过 QUIC 或 TLS 连接一个
   # egress: true 的 Portal 并注册为其中一个出口，Portal 转发的流量全部由本机路由处理。
   # QUIC 载波维持一条注册并承载所有 Flow；TLS 载波每条注册只承载一个 Flow，因此会维持一个
   # 待命池（NOW_EGRESS_TLS_POOL_MAX，默认 128）。Portal 待命集满时回 BUSY，按 3 秒冷却重试，
@@ -2524,8 +2543,11 @@ listeners:
     # congestion-controller: bbr # 仅 QUIC 载波
     # cwnd: 32 # 仅 QUIC 载波
     # morph: true # Nowhere 3 默认为开启；Portal 必须同样开启
-    # grade: full # Nowhere 3.5 Morph 伪装等级：full（默认，全量伪装）或 core（仅伪装 TLS 记录头及 QUIC 关键首尾区间）；必须与 Portal 一致，morph 关闭时也会校验合法性
-    # cipher: chacha # Nowhere 3.5 Morph 加密算法：chacha（默认，ChaCha20-IETF）或 aes（AES-128-CTR）；必须与 Portal 一致，morph 关闭时也会校验合法性
+    # grade: core # Nowhere 3.6 Morph 伪装等级：core（默认）或 full；必须与 Portal 一致，morph 关闭时也会校验合法性
+    # cipher: aes # Nowhere 3.6 Morph 加密算法：aes（默认，AES-128-CTR）或 chacha；必须与 Portal 一致，morph 关闭时也会校验合法性
+    # udp-mode: socket # Nowhere 3.6 UDP 线格式：socket（默认）或 target（3.5.0 旧格式）；必须与 Portal 一致
+    # 省略以上全部字段即为 Nowhere 3.6.1 原生配置；Portal 为 3.5.0 时须同步回退
+    # grade: full + cipher: chacha + udp-mode: target。
 
   - name: shadowquic-in-1
     type: shadowquic

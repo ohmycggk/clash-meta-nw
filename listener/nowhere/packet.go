@@ -14,6 +14,8 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
+	nwtransport "github.com/metacubex/mihomo/transport/nowhere"
+	"github.com/metacubex/mihomo/transport/nowhere/core/wire"
 
 	"github.com/metacubex/fswatch"
 )
@@ -177,10 +179,11 @@ var v3PacketFlowSeq atomic.Uint64
 // hands a user-to-target packet to the tunnel, and a Read takes a
 // target-to-user packet the tunnel wrote back.
 type v3PacketPipe struct {
-	in     chan []byte
-	out    chan []byte
-	closed chan struct{}
-	lAddr  net.Addr
+	in       chan []byte
+	socketIn chan *v3SocketPacket
+	out      chan []byte
+	closed   chan struct{}
+	lAddr    net.Addr
 
 	readDeadline  pipeDeadline
 	writeDeadline pipeDeadline
@@ -192,6 +195,7 @@ func newV3PacketPipe() *v3PacketPipe {
 	id := strconv.FormatUint(v3PacketFlowSeq.Add(1), 36)
 	return &v3PacketPipe{
 		in:            make(chan []byte, 64),
+		socketIn:      make(chan *v3SocketPacket, 64),
 		out:           make(chan []byte, 64),
 		closed:        make(chan struct{}),
 		lAddr:         N.NewCustomAddr(C.NOWHERE.String(), id, &net.UDPAddr{}),
@@ -204,10 +208,15 @@ func newV3PacketPipe() *v3PacketPipe {
 // Egress upstreams use. One Read/Write moves exactly one packet.
 type v3PacketConn struct {
 	*v3PacketPipe
+	upstream *v3Upstream // non-nil only for socket-mode packets
 }
 
 func (p *v3PacketPipe) netConn() net.Conn {
 	return &v3PacketConn{v3PacketPipe: p}
+}
+
+func (p *v3PacketPipe) netSocketConn(upstream *v3Upstream) net.Conn {
+	return &v3PacketConn{v3PacketPipe: p, upstream: upstream}
 }
 
 func (c *v3PacketConn) Read(b []byte) (int, error) {
@@ -229,23 +238,18 @@ func (c *v3PacketConn) Read(b []byte) (int, error) {
 }
 
 func (c *v3PacketConn) Write(b []byte) (int, error) {
-	if isClosedChan(c.closed) {
-		return 0, net.ErrClosed
-	}
-	wait := c.writeDeadline.wait()
-	if isClosedChan(wait) {
-		return 0, os.ErrDeadlineExceeded
-	}
-	payload := make([]byte, len(b))
-	copy(payload, b)
-	select {
-	case c.in <- payload:
+	if c.upstream != nil {
+		if _, err := c.WritePacket(b); err != nil {
+			return 0, err
+		}
+		// A consumed socket-mode drop still satisfies net.Conn's write
+		// contract; WritePacket reports whether it was actually forwarded.
 		return len(b), nil
-	case <-c.closed:
-		return 0, net.ErrClosed
-	case <-wait:
-		return 0, os.ErrDeadlineExceeded
 	}
+	if _, err := c.writePacket(b, nil); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 func (c *v3PacketConn) Close() error {
@@ -254,12 +258,67 @@ func (c *v3PacketConn) Close() error {
 		c.readDeadline.set(time.Time{})
 		c.writeDeadline.set(time.Time{})
 		drainByteChan(c.in)
+		drainByteChan(c.socketIn)
 		drainByteChan(c.out)
 	})
 	return nil
 }
 
-func drainByteChan(ch chan []byte) {
+// WritePacket implements flowio.PacketWriter. Socket mode validates and decodes
+// the address before queueing so an invalid datagram cannot refresh the flow's
+// idle timer. Target mode carries a bare payload, where zero bytes are valid.
+func (c *v3PacketConn) WritePacket(b []byte) (bool, error) {
+	if len(b) > wire.MaxUDPPacket {
+		return false, nil
+	}
+	if c.upstream == nil {
+		return c.writePacket(b, nil)
+	}
+	target, offset, err := wire.DecodeTarget(b)
+	if err != nil {
+		return false, nil
+	}
+	metadata, err := c.upstream.buildMetadata(C.UDP, target)
+	if err != nil {
+		return false, nil
+	}
+	return c.writePacket(b, &v3SocketPacket{
+		pc: c.v3PacketPipe, data: b[offset:], metadata: metadata,
+	})
+}
+
+func (c *v3PacketConn) writePacket(b []byte, packet *v3SocketPacket) (bool, error) {
+	if isClosedChan(c.closed) {
+		return false, net.ErrClosed
+	}
+	wait := c.writeDeadline.wait()
+	if isClosedChan(wait) {
+		return false, os.ErrDeadlineExceeded
+	}
+	if packet != nil {
+		packet.data = append([]byte(nil), packet.data...)
+		select {
+		case c.socketIn <- packet:
+			return true, nil
+		case <-c.closed:
+			return false, net.ErrClosed
+		case <-wait:
+			return false, os.ErrDeadlineExceeded
+		}
+	}
+	payload := make([]byte, len(b))
+	copy(payload, b)
+	select {
+	case c.in <- payload:
+		return true, nil
+	case <-c.closed:
+		return false, net.ErrClosed
+	case <-wait:
+		return false, os.ErrDeadlineExceeded
+	}
+}
+
+func drainByteChan[T any](ch chan T) {
 	for {
 		select {
 		case <-ch:
@@ -324,5 +383,67 @@ func (p *v3Packet) LocalAddr() net.Addr {
 
 // InAddr returns the address the packet arrived on.
 func (p *v3Packet) InAddr() net.Addr {
+	return &net.UDPAddr{}
+}
+
+// v3SocketPacket is one socket-mode datagram: socket mode keeps a single
+// association for every destination, so the target travels inside each body
+// instead of being fixed when the association is opened.
+type v3SocketPacket struct {
+	pc       *v3PacketPipe
+	data     []byte
+	metadata *C.Metadata
+}
+
+var _ C.UDPPacketInAddr = (*v3SocketPacket)(nil)
+
+func (p *v3SocketPacket) Data() []byte {
+	return p.data
+}
+
+// WriteBack prefixes the answer with the address it came from. A nil addr is
+// the "answer from the original target" contract, which only a full-cone
+// association can hit; the metadata carries that original target.
+func (p *v3SocketPacket) WriteBack(b []byte, addr net.Addr) (int, error) {
+	if isClosedChan(p.pc.closed) {
+		return 0, net.ErrClosed
+	}
+	target, err := nwtransport.Nw3TargetFromAddr(addr)
+	if addr == nil {
+		target, err = nw3MetadataTarget(p.metadata)
+	}
+	if err != nil {
+		// A non-nil invalid source must not be replaced with the original
+		// destination. Drop this answer without ending the NAT association.
+		return 0, nil
+	}
+	body, err := wire.AppendTarget(nil, target)
+	if err != nil {
+		return 0, nil
+	}
+	if len(body)+len(b) > wire.MaxUDPPacket {
+		// Nowhere 3 has no UDP fragmentation: an oversized answer is dropped
+		// and the association keeps running.
+		return len(b), nil
+	}
+	body = append(body, b...)
+	select {
+	case p.pc.out <- body:
+		return len(b), nil
+	case <-p.pc.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (p *v3SocketPacket) Drop() {}
+
+// LocalAddr is the association's flow-scoped address: socket mode is full-cone,
+// so every packet of one flow shares one NAT entry.
+func (p *v3SocketPacket) LocalAddr() net.Addr {
+	return p.pc.lAddr
+}
+
+// InAddr returns the address the packet arrived on.
+func (p *v3SocketPacket) InAddr() net.Addr {
 	return &net.UDPAddr{}
 }

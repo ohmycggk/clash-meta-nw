@@ -161,6 +161,36 @@ func TestParseListenerNowhereALPN(t *testing.T) {
 			t.Fatal("ParseListener(nw2 grade) = nil error, want a grade error")
 		}
 	})
+	t.Run("nw3 accepts socket and target udp-mode", func(t *testing.T) {
+		for _, udpMode := range []string{"socket", "target"} {
+			parsed, err := listener.ParseListener(map[string]any{
+				"type": "nowhere", "name": "nowhere-nw3-udp-" + udpMode, "listen": "127.0.0.1", "port": 0,
+				"password": testNw3Key, "udp-mode": udpMode,
+			})
+			if err != nil {
+				t.Fatalf("ParseListener(udp-mode: %s): %v", udpMode, err)
+			}
+			if _, ok := parsed.(*inbound.Nowhere); !ok {
+				t.Fatalf("parsed = %T, want *inbound.Nowhere", parsed)
+			}
+		}
+	})
+	t.Run("nw3 rejects invalid udp-mode even with morph off", func(t *testing.T) {
+		if _, err := listener.ParseListener(map[string]any{
+			"type": "nowhere", "name": "nowhere-nw3-bad-udp-mode", "listen": "127.0.0.1", "port": 0,
+			"password": testNw3Key, "morph": false, "udp-mode": "SOCKET",
+		}); err == nil {
+			t.Fatal("ParseListener(udp-mode: SOCKET, morph: false) = nil error, want udp-mode error")
+		}
+	})
+	t.Run("nw2 rejects udp-mode", func(t *testing.T) {
+		if _, err := listener.ParseListener(map[string]any{
+			"type": "nowhere", "name": "nowhere-nw2-udp-mode", "listen": "127.0.0.1", "port": 0,
+			"password": testNw2Key, "alpn": []string{"nw2"}, "udp-mode": "target",
+		}); err == nil {
+			t.Fatal("ParseListener(nw2 udp-mode) = nil error, want a udp-mode error")
+		}
+	})
 	t.Run("nowhere-egress validates cipher and grade", func(t *testing.T) {
 		if _, err := listener.ParseListener(map[string]any{
 			"type": "nowhere-egress", "name": "egress-aes-core", "server": "127.0.0.1", "server-port": 443,
@@ -180,6 +210,20 @@ func TestParseListenerNowhereALPN(t *testing.T) {
 		}); err == nil {
 			t.Fatal("ParseListener(nowhere-egress invalid grade) = nil error, want grade error")
 		}
+		for _, udpMode := range []string{"socket", "target"} {
+			if _, err := listener.ParseListener(map[string]any{
+				"type": "nowhere-egress", "name": "egress-udp-" + udpMode, "server": "127.0.0.1", "server-port": 443,
+				"password": testNw3Key, "udp-mode": udpMode,
+			}); err != nil {
+				t.Fatalf("ParseListener(nowhere-egress udp-mode: %s): %v", udpMode, err)
+			}
+		}
+		if _, err := listener.ParseListener(map[string]any{
+			"type": "nowhere-egress", "name": "egress-bad-udp-mode", "server": "127.0.0.1", "server-port": 443,
+			"password": testNw3Key, "morph": false, "udp-mode": "Target",
+		}); err == nil {
+			t.Fatal("ParseListener(nowhere-egress invalid udp-mode) = nil error, want udp-mode error")
+		}
 	})
 }
 
@@ -194,6 +238,7 @@ func TestNewNowhereV3RejectsUnsupportedFields(t *testing.T) {
 		"next":       func(o *inbound.NowhereOption) { o.Next = &inbound.NowhereNextOption{} },
 		"ech-key":    func(o *inbound.NowhereOption) { o.EchKey = "not-a-real-key" },
 		"alpn":       func(o *inbound.NowhereOption) { o.ALPN = []string{"nw2"} },
+		"udp-mode":   func(o *inbound.NowhereOption) { o.UDPMode = "nw3" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := base()
@@ -238,6 +283,7 @@ func TestNewNowhereEgressValidation(t *testing.T) {
 		"port-range": func(o *inbound.NowhereEgressOption) { o.Port = 70000 },
 		"pin":        func(o *inbound.NowhereEgressOption) { o.Pin = "not-a-pin" },
 		"net":        func(o *inbound.NowhereEgressOption) { o.Net = "quic" },
+		"udp-mode":   func(o *inbound.NowhereEgressOption) { o.UDPMode = "UDP" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := base()
@@ -679,73 +725,78 @@ func TestNowhereV3EgressTLSShared(t *testing.T) {
 // target reports the stray framing datagrams.
 func TestNowhereV3EgressUDPForwarding(t *testing.T) {
 	for _, carrier := range []string{"udp", "tcp"} {
-		t.Run(carrier, func(t *testing.T) {
-			portalTunnel := newRecordingTunnel()
-			portal, err := inbound.NewNowhere(&inbound.NowhereOption{
-				BaseOption: nw3BaseOption(),
-				Password:   testNw3Key,
-				Net:        carrier,
-				Egress:     true,
+		for _, udpMode := range []string{"socket", "target"} {
+			t.Run(carrier+"/"+udpMode, func(t *testing.T) {
+				portalTunnel := newRecordingTunnel()
+				portal, err := inbound.NewNowhere(&inbound.NowhereOption{
+					BaseOption: nw3BaseOption(),
+					Password:   testNw3Key,
+					Net:        carrier,
+					UDPMode:    udpMode,
+					Egress:     true,
+				})
+				if err != nil {
+					t.Fatalf("NewNowhere egress portal: %v", err)
+				}
+				if err := portal.Listen(portalTunnel); err != nil {
+					t.Fatalf("portal Listen: %v", err)
+				}
+				defer func() { _ = portal.Close() }()
+				portalPort := nw3PortalPort(t, portal.Address())
+
+				client, err := outbound.NewNowhere(outbound.NowhereOption{
+					Name: "nowhere-nw3-udp-" + carrier + "-" + udpMode, Server: "127.0.0.1", Port: portalPort,
+					Password: testNw3Key, SkipCertVerify: true,
+					Net: carrier, UDPMode: udpMode, UDP: true,
+				})
+				if err != nil {
+					t.Fatalf("NewNowhere client: %v", err)
+				}
+				defer func() { _ = client.Close() }()
+
+				tunnel := newReplyTunnel()
+				egress, err := inbound.NewNowhereEgress(&inbound.NowhereEgressOption{
+					BaseOption: inbound.BaseOption{NameStr: "nw3-udp-egress-" + carrier + "-" + udpMode, Listen: "127.0.0.1", Port: "0"},
+					Server:     "127.0.0.1", Port: portalPort, Password: testNw3Key,
+					Net: carrier, UDPMode: udpMode, SkipCertVerify: true,
+				})
+				if err != nil {
+					t.Fatalf("NewNowhereEgress: %v", err)
+				}
+				if err := egress.Listen(tunnel); err != nil {
+					t.Fatalf("egress Listen: %v", err)
+				}
+				defer func() { _ = egress.Close() }()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				// An IP literal keeps the test free of DNS: socket mode resolves
+				// the metadata destination before opening the association.
+				pc, err := client.ListenPacketContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: 53})
+				if err != nil {
+					t.Fatalf("open udp flow: %v", err)
+				}
+				defer func() { _ = pc.Close() }()
+				_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+				payload := []byte("nowhere nw3 egress udp")
+				if _, err := pc.WriteTo(payload, nil); err != nil {
+					t.Fatalf("udp write: %v", err)
+				}
+				buf := make([]byte, 256)
+				n, from, err := pc.ReadFrom(buf)
+				if err != nil {
+					t.Fatalf("udp read: %v (target saw %q)", err, tunnel.datagrams())
+				}
+				if string(buf[:n]) != nw3UDPReplyPayload {
+					t.Fatalf("udp read %q from %v, want %q", buf[:n], from, nw3UDPReplyPayload)
+				}
+				seen := tunnel.datagrams()
+				if len(seen) != 1 || string(seen[0]) != string(payload) {
+					t.Fatalf("target saw %q, want only the %q payload", seen, payload)
+				}
 			})
-			if err != nil {
-				t.Fatalf("NewNowhere egress portal: %v", err)
-			}
-			if err := portal.Listen(portalTunnel); err != nil {
-				t.Fatalf("portal Listen: %v", err)
-			}
-			defer func() { _ = portal.Close() }()
-			portalPort := nw3PortalPort(t, portal.Address())
-
-			client, err := outbound.NewNowhere(outbound.NowhereOption{
-				Name: "nowhere-nw3-udp-" + carrier, Server: "127.0.0.1", Port: portalPort,
-				Password: testNw3Key, SkipCertVerify: true,
-				Net: carrier, UDP: true,
-			})
-			if err != nil {
-				t.Fatalf("NewNowhere client: %v", err)
-			}
-			defer func() { _ = client.Close() }()
-
-			tunnel := newReplyTunnel()
-			egress, err := inbound.NewNowhereEgress(&inbound.NowhereEgressOption{
-				BaseOption: inbound.BaseOption{NameStr: "nw3-udp-egress-" + carrier, Listen: "127.0.0.1", Port: "0"},
-				Server:     "127.0.0.1", Port: portalPort, Password: testNw3Key,
-				Net: carrier, SkipCertVerify: true,
-			})
-			if err != nil {
-				t.Fatalf("NewNowhereEgress: %v", err)
-			}
-			if err := egress.Listen(tunnel); err != nil {
-				t.Fatalf("egress Listen: %v", err)
-			}
-			defer func() { _ = egress.Close() }()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			pc, err := client.ListenPacketContext(ctx, &C.Metadata{Host: "example.com", DstPort: 53})
-			if err != nil {
-				t.Fatalf("open udp flow: %v", err)
-			}
-			defer func() { _ = pc.Close() }()
-			_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
-
-			payload := []byte("nowhere nw3 egress udp")
-			if _, err := pc.WriteTo(payload, nil); err != nil {
-				t.Fatalf("udp write: %v", err)
-			}
-			buf := make([]byte, 256)
-			n, from, err := pc.ReadFrom(buf)
-			if err != nil {
-				t.Fatalf("udp read: %v (target saw %q)", err, tunnel.datagrams())
-			}
-			if string(buf[:n]) != nw3UDPReplyPayload {
-				t.Fatalf("udp read %q from %v, want %q", buf[:n], from, nw3UDPReplyPayload)
-			}
-			seen := tunnel.datagrams()
-			if len(seen) != 1 || string(seen[0]) != string(payload) {
-				t.Fatalf("target saw %q, want only the %q payload", seen, payload)
-			}
-		})
+		}
 	}
 }
 
@@ -1012,7 +1063,7 @@ func TestNowhereV3EgressAESForwarding(t *testing.T) {
 }
 
 // TestNowhereV3EgressCoreGradeForwarding exercises the full Portal (egress: true) +
-// Egress + Vector trio under Nowhere 3.5 Core Morph across both carriers (TCP/TLS
+// Egress + Vector trio under Nowhere 3.6 Core Morph across both carriers (TCP/TLS
 // and UDP/QUIC) and both ciphers (chacha and aes).
 func TestNowhereV3EgressCoreGradeForwarding(t *testing.T) {
 	for _, netName := range []string{"tcp", "udp"} {

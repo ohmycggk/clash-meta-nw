@@ -108,7 +108,9 @@ func TestNowhereV3ConcurrentUDPNoGoroutineLeakAndDistinctLocalAddr(t *testing.T)
 	runOneFlow := func(cli *outbound.Nowhere, id int) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		pc, err := cli.ListenPacketContext(ctx, &C.Metadata{Host: "example.com", DstPort: 53})
+		// An IP literal keeps the test free of DNS: socket mode resolves the
+		// metadata destination before opening the association.
+		pc, err := cli.ListenPacketContext(ctx, &C.Metadata{Host: "127.0.0.1", DstPort: 53})
 		if err != nil {
 			return fmt.Errorf("flow %d ListenPacketContext: %w", id, err)
 		}

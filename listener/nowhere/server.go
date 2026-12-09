@@ -88,6 +88,10 @@ func New(config LC.NowhereServer, lc C.InboundListenConfig, tunnel C.Tunnel, add
 	if err != nil {
 		return nil, fmt.Errorf("nowhere: portal grade: %w", err)
 	}
+	udpMode, err := nwtransport.ParseNowhereUDPMode(config.UDPMode)
+	if err != nil {
+		return nil, fmt.Errorf("nowhere: portal udp-mode: %w", err)
+	}
 	tlsConfig, quicTLSConfig, err := nw3ServerTLSConfigs(config, netName)
 	if err != nil {
 		return nil, err
@@ -114,6 +118,7 @@ func New(config LC.NowhereServer, lc C.InboundListenConfig, tunnel C.Tunnel, add
 		Morph:            config.Morph,
 		MorphCipher:      morphCipher,
 		MorphGrade:       morphGrade,
+		UDPMode:          udpMode,
 		TLS:              tlsConfig,
 		Upstream:         upstream,
 		Egress:           config.Egress,
@@ -289,6 +294,7 @@ type Egress struct {
 
 	morphCipher      morph.Cipher
 	morphGrade       morph.Grade
+	udpMode          wire.UDPMode
 	datagramOverhead int
 	portalAddr       string
 	tlsConfig        *stdtls.Config
@@ -328,6 +334,10 @@ func NewEgress(ctx context.Context, config LC.NowhereEgress, tunnel C.Tunnel, ad
 	if err != nil {
 		return nil, fmt.Errorf("nowhere: egress grade: %w", err)
 	}
+	udpMode, err := nwtransport.ParseNowhereUDPMode(config.UDPMode)
+	if err != nil {
+		return nil, fmt.Errorf("nowhere: egress udp-mode: %w", err)
+	}
 	// An omitted net is QUIC, the Nowhere 3 egress default. The inbound layer
 	// already resolves it; this keeps a direct LC.NowhereEgress caller on the
 	// documented default instead of NowhereNet's tcp fallback.
@@ -339,7 +349,7 @@ func NewEgress(ctx context.Context, config LC.NowhereEgress, tunnel C.Tunnel, ad
 	if err != nil {
 		return nil, fmt.Errorf("nowhere: egress net: %w", err)
 	}
-	// Validate Nowhere 3.5 runtime env settings here, so a typo fails the
+	// Validate Nowhere 3.6 runtime env settings here, so a typo fails the
 	// inbound at config load instead of logging forever from the reconnect loop.
 	if _, err := nwruntime.Load(config.Password, config.Morph && netName == nwtransport.NowhereNetUDP); err != nil {
 		return nil, fmt.Errorf("nowhere: egress runtime: %w", err)
@@ -374,6 +384,7 @@ func NewEgress(ctx context.Context, config LC.NowhereEgress, tunnel C.Tunnel, ad
 		ctx:              ctx,
 		morphCipher:      morphCipher,
 		morphGrade:       morphGrade,
+		udpMode:          udpMode,
 		datagramOverhead: datagramOverhead,
 		upstream: &v3Upstream{
 			tunnel:    tunnel,
@@ -467,6 +478,7 @@ func (e *Egress) run(ctx context.Context) {
 			Morph:            e.config.Morph,
 			MorphCipher:      e.morphCipher,
 			MorphGrade:       e.morphGrade,
+			UDPMode:          e.udpMode,
 			PortalAddr:       e.portalAddr,
 			TLS:              e.tlsConfig,
 			DialTCP:          e.dialTCP,
@@ -548,6 +560,34 @@ func (u *v3Upstream) DialUDP(ctx context.Context, target wire.Target) (net.Conn,
 	return pc.netConn(), nil
 }
 
+// OpenUDP hands one socket-mode UDP association to the tunnel. Unlike DialUDP,
+// this association is not bound to a target: every datagram body carries its
+// own address, so the tunnel sees a full-cone socket and one NAT entry per
+// flow.
+func (u *v3Upstream) OpenUDP(ctx context.Context) (net.Conn, error) {
+	pc := newV3PacketPipe()
+	go u.serveSocketUDP(pc)
+	return pc.netSocketConn(u), nil
+}
+
+// serveSocketUDP feeds the tunnel one datagram at a time. WritePacket has
+// already decoded and validated each address, so delivery never repeats that
+// work or queues malformed bodies. One association may talk to any number of
+// destinations.
+func (u *v3Upstream) serveSocketUDP(pc *v3PacketPipe) {
+	for {
+		select {
+		case <-pc.closed:
+			return
+		case packet, ok := <-pc.socketIn:
+			if !ok {
+				return
+			}
+			u.tunnel.HandleUDPPacket(packet, packet.metadata)
+		}
+	}
+}
+
 // serveUDP feeds the tunnel one datagram at a time. HandleUDPPacket is
 // non-blocking (it queues onto the UDP workers and drops under backpressure),
 // so the loop is only bounded by the flow's own lifetime.
@@ -591,4 +631,23 @@ func (u *v3Upstream) buildMetadata(network C.NetWork, target wire.Target) (*C.Me
 	}
 	inbound.ApplyAdditions(metadata, u.additions...)
 	return metadata, nil
+}
+
+// nw3MetadataTarget rebuilds the wire target of the packet's original
+// destination. It only serves the WriteBack(nil) contract; the tunnel normally
+// answers with the real source address it read back.
+func nw3MetadataTarget(metadata *C.Metadata) (wire.Target, error) {
+	if metadata == nil {
+		return wire.Target{}, errors.New("nowhere: nil destination metadata")
+	}
+	if metadata.Host != "" {
+		if address, err := netip.ParseAddr(metadata.Host); err == nil {
+			return wire.NewIPTarget(address.Unmap().WithZone(""), metadata.DstPort)
+		}
+		return wire.NewDomainTarget(metadata.Host, metadata.DstPort)
+	}
+	if metadata.DstIP.IsValid() {
+		return wire.NewIPTarget(metadata.DstIP.Unmap().WithZone(""), metadata.DstPort)
+	}
+	return wire.Target{}, errors.New("nowhere: empty destination")
 }

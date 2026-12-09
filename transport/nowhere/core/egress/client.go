@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/transport/nowhere/core/dgram"
@@ -38,9 +39,13 @@ type Config struct {
 	Upstream    interface {
 		DialTCP(ctx context.Context, target wire.Target) (net.Conn, error)
 		DialUDP(ctx context.Context, target wire.Target) (net.Conn, error)
+		OpenUDP(ctx context.Context) (net.Conn, error)
 	}
 	UploadMbps   int
 	DownloadMbps int
+	// UDPMode selects addressed UDP socket packets or legacy bare-payload
+	// target associations. The zero value is UDPSocket.
+	UDPMode wire.UDPMode
 	// DatagramOverhead is subtracted from the QUIC datagram size. Morph UDP
 	// uses 12 for the unmasked nonce so the prefix counts toward the path MTU.
 	DatagramOverhead int
@@ -60,6 +65,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if !cfg.MorphGrade.Valid() {
 		return errors.New("grade must be full or core")
+	}
+	if !cfg.UDPMode.Valid() {
+		return errors.New("udp must be socket or target")
 	}
 	if cfg.Upstream == nil {
 		return errors.New("nw3: egress requires an upstream")
@@ -191,7 +199,8 @@ func (s *session) tlsOnce(ctx context.Context) int {
 	if ctx.Err() != nil {
 		return 0
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, s.rt.HandshakeTimeout)
+	setupCtx, cancel := context.WithTimeout(ctx, s.rt.HandshakeTimeout)
+	defer cancel()
 	type dialResult struct {
 		conn net.Conn
 		err  error
@@ -200,7 +209,7 @@ func (s *session) tlsOnce(ctx context.Context) int {
 	var dialAbandoned bool
 	dialed := make(chan dialResult, 1)
 	go func() {
-		conn, err := s.cfg.DialTCP(dialCtx, s.cfg.PortalAddr)
+		conn, err := s.cfg.DialTCP(setupCtx, s.cfg.PortalAddr)
 		dialMu.Lock()
 		if dialAbandoned {
 			dialMu.Unlock()
@@ -214,7 +223,7 @@ func (s *session) tlsOnce(ctx context.Context) int {
 	}()
 	var raw net.Conn
 	select {
-	case <-dialCtx.Done():
+	case <-setupCtx.Done():
 		cancel()
 		dialMu.Lock()
 		dialAbandoned = true
@@ -230,8 +239,8 @@ func (s *session) tlsOnce(ctx context.Context) int {
 		s.cool(ctx)
 		return 0
 	case got := <-dialed:
-		cancel()
 		if got.err != nil {
+			cancel()
 			if got.conn != nil {
 				_ = got.conn.Close()
 			}
@@ -251,13 +260,9 @@ func (s *session) tlsOnce(ctx context.Context) int {
 		raw = wrapped
 	}
 	tlsConn := tls.Client(raw, s.cfg.TLS)
-	stopClose := context.AfterFunc(ctx, func() {
-		_ = tlsConn.Close()
-	})
+	stopClose := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
 	defer stopClose()
-	_ = tlsConn.SetDeadline(time.Now().Add(s.rt.HandshakeTimeout))
-	err := tlsConn.Handshake()
-	_ = tlsConn.SetDeadline(time.Time{})
+	err := tlsConn.HandshakeContext(setupCtx)
 	if err != nil {
 		_ = tlsConn.Close()
 		s.cool(ctx)
@@ -270,6 +275,8 @@ func (s *session) tlsOnce(ctx context.Context) int {
 		s.cool(ctx)
 		return 0
 	}
+	clearDeadline := armContextDeadline(setupCtx, tlsConn)
+	defer clearDeadline()
 	if err := wire.WriteAuthFrame(tlsConn, s.creds, wire.RoleEgress, wire.AuthTLS, exp); err != nil {
 		_ = tlsConn.Close()
 		return 0
@@ -279,12 +286,14 @@ func (s *session) tlsOnce(ctx context.Context) int {
 		_ = tlsConn.Close()
 		return 0
 	}
+	clearDeadline()
+	cancel()
 	// The standby TTL starts only after ACCEPTED. The first read is FlowStart;
 	// its arrival, or the deadline, ends standby. A deadline is expiry and
 	// does not grow the pool.
 	br := bufio.NewReader(tlsConn)
 	_ = tlsConn.SetReadDeadline(time.Now().Add(runtime.TLSStandbyTTL))
-	kind, target, ok, err := wire.ReadFlowRequest(br)
+	kind, target, ok, err := wire.ReadFlowRequestWithMode(br, s.cfg.UDPMode)
 	_ = tlsConn.SetReadDeadline(time.Time{})
 	if err != nil || !ok {
 		if err != nil && ctx.Err() == nil && !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -339,6 +348,8 @@ func (s *session) quicOnce(ctx context.Context) error {
 	if st.ID() != 0 {
 		return errors.New("nw3: authentication stream was not stream 0")
 	}
+	clearDeadline := armContextDeadline(regCtx, st)
+	defer clearDeadline()
 	exp, err := exporter(conn)
 	if err != nil {
 		return err
@@ -350,12 +361,13 @@ func (s *session) quicOnce(ctx context.Context) error {
 		return err
 	}
 	res, err := wire.ReadRegistrationResult(st)
+	clearDeadline()
 	cancel()
+	_ = st.Close()
+	st = nil
 	if err != nil {
 		return err
 	}
-	_ = st.Close()
-	st = nil
 	if res == wire.RegistrationBusy {
 		return ErrBusy
 	}
@@ -385,8 +397,10 @@ func (s *session) quicOnce(ctx context.Context) error {
 
 func (s *session) serveStream(ctx context.Context, router *dgram.Router, st qio.Stream, server bool) {
 	defer st.Close()
+	_ = st.SetReadDeadline(time.Now().Add(s.rt.FlowSetupTimeout))
 	br := bufio.NewReader(st)
-	kind, target, ok, err := wire.ReadFlowRequest(br)
+	kind, target, ok, err := wire.ReadFlowRequestWithMode(br, s.cfg.UDPMode)
+	_ = st.SetReadDeadline(time.Time{})
 	if !ok && err == nil {
 		// A clean EOF before FlowStart is an idle close, not a bad request.
 		return
@@ -415,6 +429,8 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 	var err error
 	if kind == wire.FlowTCP {
 		peer, err = s.cfg.Upstream.DialTCP(dialCtx, target)
+	} else if s.cfg.UDPMode == wire.UDPSocket {
+		peer, err = s.cfg.Upstream.OpenUDP(dialCtx)
 	} else {
 		peer, err = s.cfg.Upstream.DialUDP(dialCtx, target)
 	}
@@ -424,22 +440,22 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 		return
 	}
 	defer peer.Close()
-	var (
-		id   uint32
-		flow *dgram.Flow
-	)
+	var id uint32
+	var flow *dgram.Flow
 	if kind == wire.FlowUDP && router != nil {
 		id, err = wire.UDPFlowID(streamID, server)
 		if err != nil {
 			_ = wire.WriteSetupResult(client, wire.SetupFlowLimit)
 			return
 		}
-		// Install the route before READY so the Portal's first UDP datagram
-		// cannot race ahead of registration and get dropped.
+		// The route must exist before READY: the peer may send a datagram as
+		// soon as it observes READY on the reliable control stream.
 		flow = router.Register(id)
-		defer router.CloseFlow(id)
 	}
 	if err := wire.WriteSetupResult(client, wire.SetupReady); err != nil {
+		if flow != nil {
+			router.Unregister(id)
+		}
 		return
 	}
 	if kind == wire.FlowTCP {
@@ -450,7 +466,7 @@ func (s *session) serveOne(ctx context.Context, client *pipe, router *dgram.Rout
 		relayUoT(client, peer, s.up, s.down, s.rt.UDPIdleTimeout)
 		return
 	}
-	relayQUIC(router, id, flow, client, peer, s.up, s.down, s.rt.UDPIdleTimeout)
+	relayQUIC(router, flow, client, peer, s.up, s.down, s.rt.UDPIdleTimeout)
 }
 
 func exportTLS(state tls.ConnectionState) (wire.Exporter, error) {
@@ -463,6 +479,28 @@ func exportTLS(state tls.ConnectionState) (wire.Exporter, error) {
 		return out, errors.New("nw3: short exporter")
 	}
 	return out, nil
+}
+
+// armContextDeadline bounds registration I/O by ctx and makes cancellation
+// interrupt an in-flight read or write immediately.
+func armContextDeadline(ctx context.Context, conn interface{ SetDeadline(time.Time) error }) func() {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		close(done)
+	})
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if !stop() {
+				<-done
+			}
+			_ = conn.SetDeadline(time.Time{})
+		})
+	}
 }
 
 func exporter(conn qio.Conn) (wire.Exporter, error) {
@@ -509,7 +547,90 @@ func (p *pipe) CloseWrite() error {
 	return p.Close()
 }
 
+// udpIdle is a shared bidirectional inactivity timer. Only successful packet
+// forwarding calls touch; receiving a packet that is subsequently dropped does
+// not keep an otherwise idle flow alive.
+type udpIdle struct {
+	last       atomic.Int64
+	activity   chan struct{}
+	stop       chan struct{}
+	done       chan struct{}
+	exited     chan struct{}
+	stopOnce   sync.Once
+	expireOnce sync.Once
+}
+
+func newUDPIdle(timeout time.Duration, expire func()) *udpIdle {
+	if timeout <= 0 {
+		return nil
+	}
+	u := &udpIdle{
+		activity: make(chan struct{}, 1),
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+		exited:   make(chan struct{}),
+	}
+	u.last.Store(time.Now().UnixNano())
+	go func() {
+		defer close(u.exited)
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-u.stop:
+				return
+			case <-u.activity:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(timeout)
+			case <-timer.C:
+				left := timeout - time.Since(time.Unix(0, u.last.Load()))
+				if left > 0 {
+					timer.Reset(left)
+					continue
+				}
+				u.expireOnce.Do(func() {
+					close(u.done)
+					if expire != nil {
+						expire()
+					}
+				})
+				return
+			}
+		}
+	}()
+	return u
+}
+
+func (u *udpIdle) touch() {
+	if u == nil {
+		return
+	}
+	u.last.Store(time.Now().UnixNano())
+	select {
+	case u.activity <- struct{}{}:
+	default:
+	}
+}
+
+func (u *udpIdle) close() {
+	if u == nil {
+		return
+	}
+	u.stopOnce.Do(func() { close(u.stop) })
+	<-u.exited
+}
+
 func relayUoT(client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Duration) {
+	watch := newUDPIdle(idle, func() {
+		_ = udp.Close()
+		_ = client.Close()
+	})
+	defer watch.close()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -522,8 +643,12 @@ func relayUoT(client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Du
 				break
 			}
 			_ = up.WaitN(context.Background(), len(pkt))
-			if _, err := udp.Write(pkt); err != nil {
+			sent, err := flowio.WritePacket(udp, pkt)
+			if err != nil {
 				break
+			}
+			if sent {
+				watch.touch()
 			}
 		}
 		_ = udp.Close()
@@ -534,7 +659,6 @@ func relayUoT(client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Du
 		defer bufpool.PutUDP(bp)
 		buf := *bp
 		for {
-			_ = udp.SetReadDeadline(time.Now().Add(idle))
 			n, err := udp.Read(buf)
 			if err != nil {
 				break
@@ -543,30 +667,39 @@ func relayUoT(client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Du
 			if err := wire.WriteUoT(client, buf[:n]); err != nil {
 				break
 			}
+			watch.touch()
 		}
-		_ = client.CloseWrite()
+		_ = client.Close()
 	}()
 	wg.Wait()
 }
 
-func relayQUIC(router *dgram.Router, id uint32, flow *dgram.Flow, client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Duration) {
+func relayQUIC(router *dgram.Router, flow *dgram.Flow, client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Duration) {
+	id := flow.ID
+	defer router.CloseFlow(id)
 	done := make(chan struct{})
 	var once sync.Once
 	finish := func() { once.Do(func() { close(done) }) }
+	watch := newUDPIdle(idle, func() {
+		finish()
+		_ = udp.Close()
+		_ = client.Close()
+	})
+	defer watch.close()
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		var b [1]byte
 		_, _ = client.Read(b[:])
 		finish()
 	}()
-	var wg sync.WaitGroup
-	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		bp := bufpool.GetUDP()
 		defer bufpool.PutUDP(bp)
 		buf := *bp
 		for {
-			_ = udp.SetReadDeadline(time.Now().Add(idle))
 			n, err := udp.Read(buf)
 			if err != nil {
 				finish()
@@ -574,38 +707,37 @@ func relayQUIC(router *dgram.Router, id uint32, flow *dgram.Flow, client *pipe, 
 			}
 			_ = down.WaitN(context.Background(), n)
 			if err := router.Send(id, buf[:n]); err != nil {
+				if errors.Is(err, wire.ErrDatagramTooLarge) || errors.Is(err, wire.ErrFragmentLimit) {
+					continue
+				}
 				finish()
 				return
 			}
+			watch.touch()
 		}
+	}()
+	defer func() {
+		_ = udp.Close()
+		_ = client.Close()
+		wg.Wait()
 	}()
 	for {
 		select {
 		case <-done:
-			_ = udp.Close()
-			wg.Wait()
-			_ = client.CloseWrite()
 			return
 		case <-flow.Done():
-			_ = udp.Close()
-			wg.Wait()
-			_ = client.CloseWrite()
 			return
 		case pkt, ok := <-flow.C:
 			if !ok {
-				_ = udp.Close()
-				wg.Wait()
-				_ = client.CloseWrite()
 				return
 			}
 			_ = up.WaitN(context.Background(), len(pkt))
-			_ = udp.SetWriteDeadline(time.Now().Add(idle))
-			if _, err := udp.Write(pkt); err != nil {
-				finish()
-				_ = udp.Close()
-				wg.Wait()
-				_ = client.CloseWrite()
+			sent, err := flowio.WritePacket(udp, pkt)
+			if err != nil {
 				return
+			}
+			if sent {
+				watch.touch()
 			}
 		}
 	}
