@@ -223,6 +223,28 @@ func TestNw3AddrFromTarget(t *testing.T) {
 	}
 }
 
+func TestNw3MappedIPv6CodecAndHostUnmapContracts(t *testing.T) {
+	mapped := netip.MustParseAddr("::ffff:192.0.2.7")
+	target, err := NewNw3IPTarget(mapped, 53)
+	if err != nil {
+		t.Fatalf("NewNw3IPTarget(mapped): %v", err)
+	}
+	if target.Addr != mapped || !target.Addr.Is4In6() {
+		t.Fatalf("NewNw3IPTarget changed the 3.7.1 mapped codec: %+v", target)
+	}
+	encoded, err := wire.AppendTarget(nil, target)
+	if err != nil || len(encoded) != 19 || encoded[0] != 4 {
+		t.Fatalf("mapped target encoding = %x, %v; want ATYP_IPV6", encoded, err)
+	}
+	hostTarget, err := Nw3TargetFromAddr(&net.UDPAddr{IP: net.ParseIP("192.0.2.7"), Port: 53})
+	if err != nil {
+		t.Fatalf("Nw3TargetFromAddr(mapped): %v", err)
+	}
+	if hostTarget.Addr != netip.MustParseAddr("192.0.2.7") || hostTarget.Addr.Is4In6() {
+		t.Fatalf("host conversion lost its existing Unmap contract: %+v", hostTarget)
+	}
+}
+
 // TestNw3TargetWireRoundTrip covers the socket-mode body framing both the
 // outbound adapter and the Portal rely on: AppendTarget writes the address and
 // DecodeTarget reports the payload offset.

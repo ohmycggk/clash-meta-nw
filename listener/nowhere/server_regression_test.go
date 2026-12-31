@@ -169,6 +169,15 @@ func TestNowhereV3ConcurrentUDPNoGoroutineLeakAndDistinctLocalAddr(t *testing.T)
 	for err := range errCh {
 		t.Fatal(err)
 	}
+	// TLS Ember deliberately keeps demand-created standbys alive while the
+	// client is open. Close both clients before taking the leak baseline so the
+	// assertion covers shutdown of those tasks and the shared QUIC session.
+	if err := tcpClient.Close(); err != nil {
+		t.Fatalf("close TCP client: %v", err)
+	}
+	if err := udpClient.Close(); err != nil {
+		t.Fatalf("close QUIC client: %v", err)
+	}
 
 	tun.mu.Lock()
 	distinct := len(tun.addrs)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/transport/nowhere/core/morph"
+	"github.com/metacubex/mihomo/transport/nowhere/core/qio"
 	nwruntime "github.com/metacubex/mihomo/transport/nowhere/core/runtime"
 	"github.com/metacubex/mihomo/transport/nowhere/core/wire"
 	"github.com/metacubex/quic-go"
@@ -195,6 +196,129 @@ func TestPreAuthGateDoesNotLeakClosedConnAndClearsOnClose(t *testing.T) {
 	qln.gate.mu.RUnlock()
 	if remaining != 0 {
 		t.Fatalf("preAuthGate retained %d entries after QIOListener.Close, want 0", remaining)
+	}
+}
+
+// TestDialNowhereQUICPreAuthReleaseAndForget verifies that the client-side
+// default QUIC config has the same pre-auth admission contract as the Portal:
+// Vector.confirmQUIC can release the 64 KiB initial window, and either local or
+// remote close removes the gate entry instead of retaining the connection.
+func TestDialNowhereQUICPreAuthReleaseAndForget(t *testing.T) {
+	certPEM, keyPEM, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
+	if err != nil {
+		t.Fatalf("NewRandomTLSKeyPair: %v", err)
+	}
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	srvPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer srvPC.Close()
+	srvTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		NextProtos:   []string{wire.ALPN},
+	}
+	lnCtx, lnCancel := context.WithCancel(context.Background())
+	defer lnCancel()
+	qlnIface, err := ListenNowhereQUIC(lnCtx, srvPC, srvTLS, nil, nil, "", 0)
+	if err != nil {
+		t.Fatalf("ListenNowhereQUIC: %v", err)
+	}
+	qln := qlnIface.(*QIOListener)
+	defer qln.Close()
+
+	type acceptResult struct {
+		conn qio.Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		conn, err := qln.Accept(lnCtx)
+		accepted <- acceptResult{conn: conn, err: err}
+	}()
+	cliPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("client ListenPacket: %v", err)
+	}
+	defer cliPC.Close()
+	cliTLS := &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "localhost",
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		NextProtos:         []string{wire.ALPN},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cliIface, err := DialNowhereQUIC(ctx, fakePacketDialer{pc: cliPC}, srvPC.LocalAddr().String(), cliTLS, nil, nil, "", 0)
+	if err != nil {
+		t.Fatalf("DialNowhereQUIC: %v", err)
+	}
+	defer func() { _ = cliIface.CloseWithError(0, "test cleanup") }()
+	cli := cliIface.(*QIOConn)
+	if cli.gate == nil {
+		t.Fatal("client QUIC connection did not retain its pre-auth gate")
+	}
+	if cli.releasePreAuth == nil {
+		t.Fatal("client QUIC connection has no ReleasePreAuth callback")
+	}
+	var srv *QIOConn
+	select {
+	case result := <-accepted:
+		if result.err != nil {
+			t.Fatalf("Accept: %v", result.err)
+		}
+		srv = result.conn.(*QIOConn)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server Accept")
+	}
+	// The client owns a separate gate for its receive-window admission; the
+	// listener gate above protects the server side independently.
+	gate := cli.gate
+	if gate.allow(cli.conn, 1024) {
+		t.Fatal("unconfirmed client was allowed to grow its connection window")
+	}
+	cli.ReleasePreAuth()
+	if !gate.allow(cli.conn, 1024) {
+		t.Fatal("ReleasePreAuth did not release the client connection window")
+	}
+	// A peer-initiated close exercises the client's context.AfterFunc cleanup,
+	// rather than the synchronous CloseWithError path.
+	if err := srv.CloseWithError(0, "done"); err != nil {
+		t.Fatalf("server CloseWithError: %v", err)
+	}
+	select {
+	case <-srv.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("server connection did not observe client close")
+	}
+	// Closing through QIOConn forgets synchronously; the AfterFunc path covers
+	// a peer-initiated close and must converge to the same empty state.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		gate.mu.RLock()
+		remaining := len(gate.released)
+		gate.mu.RUnlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("preAuthGate retained %d client connections after close", remaining)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// A late confirmation after close must not resurrect the forgotten entry.
+	cli.ReleasePreAuth()
+	gate.mu.RLock()
+	remaining := len(gate.released)
+	gate.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("late ReleasePreAuth retained %d closed connections", remaining)
 	}
 }
 

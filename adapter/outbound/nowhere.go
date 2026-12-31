@@ -22,10 +22,12 @@ import (
 	"github.com/metacubex/tls"
 )
 
-// Nowhere is the Nowhere 3 (nw3) proxy outbound. Nowhere 3 speaks exactly one
-// transport per endpoint — tcp (TLS over TCP) or udp (QUIC) — with TLS 1.3,
-// ALPN nw3 and no multiplexing: the vendored Vector owns the handshake on both
-// transports and every flow rides its own session. Nowhere 2 keeps its own
+// Nowhere is the Nowhere 3.7.1 (nw3) proxy outbound. It speaks exactly one
+// transport per endpoint: TLS over TCP or QUIC, pinned to TLS 1.3 and ALPN nw3.
+// TCP enables the Vector's demand-driven Ember standby pool by default. QUIC
+// decouples the first flow's setup result from session publication, so concurrent
+// cold flows share the authenticated session without waiting on one another.
+// Core Morph supplies TCP writev on the TLS carrier. Nowhere 2 keeps its own
 // outbound in nowhere_v2.go; the two stacks share no handshake.
 type Nowhere struct {
 	*Base
@@ -233,7 +235,8 @@ func (n *Nowhere) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
-// Close implements C.ProxyAdapter.
+// Close implements C.ProxyAdapter. Vector.Close cancels Ember preparation and
+// hard-closes its standby sockets, then closes every QUIC stream and session.
 func (n *Nowhere) Close() error {
 	if n.client != nil {
 		return n.client.Close()
@@ -338,6 +341,9 @@ func NewNowhere(option NowhereOption) (*Nowhere, error) {
 	}
 	switch netName {
 	case nwtransport.NowhereNetTCP:
+		// Ember is demand-driven: no background dial starts until a real TLS
+		// FlowRequest has been flushed. QUIC keeps Ember disabled.
+		cfg.Ember = true
 		cfg.PortalAddr = addr
 		cfg.DialTCP = func(ctx context.Context, dialAddr string) (net.Conn, error) {
 			return hostDialer.DialContext(ctx, "tcp", dialAddr)

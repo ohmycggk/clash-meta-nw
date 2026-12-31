@@ -264,6 +264,10 @@ func TestV3PacketConnWritePacket(t *testing.T) {
 			{"boundary", frame(boundaryPayload), boundaryPayload, true},
 			{"invalid address", []byte{0xff, 0xff}, nil, false},
 			{"truncated address", []byte{0x01, 192}, nil, false},
+			{"zero port", []byte{0x01, 192, 0, 2, 1, 0, 0}, nil, false},
+			{"empty domain", []byte{0x03, 0x00, 0x00, 53}, nil, false},
+			{"invalid domain", []byte{0x03, 0x03, 'a', ' ', 'b', 0, 53}, nil, false},
+			{"truncated ipv6", []byte{0x04, 0, 0}, nil, false},
 			{"oversize", make([]byte, wire.MaxUDPPacket+1), nil, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -316,6 +320,36 @@ func TestV3PacketConnWritePacket(t *testing.T) {
 			case pkt := <-pipe.socketIn:
 				t.Fatalf("Write(invalid) queued %+v", pkt)
 			default:
+			}
+		})
+
+		t.Run("mapped ipv6 target retains codec contract", func(t *testing.T) {
+			pipe := newV3PacketPipe()
+			conn := pipe.netSocketConn(&v3Upstream{})
+			t.Cleanup(func() { _ = conn.Close() })
+			mapped := netip.MustParseAddr("::ffff:192.0.2.7")
+			target, err := wire.NewIPTarget(mapped, 53)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := wire.AppendTarget(nil, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = append(body, []byte("mapped")...)
+			if written, err := packetWriter(t, conn).WritePacket(body); err != nil || !written {
+				t.Fatalf("WritePacket(mapped) = (%v, %v), want (true, nil)", written, err)
+			}
+			select {
+			case pkt := <-pipe.socketIn:
+				if pkt.metadata.DstIP != mapped || pkt.metadata.DstPort != 53 {
+					t.Fatalf("mapped destination = %s:%d, want %s", pkt.metadata.DstIP, pkt.metadata.DstPort, mapped)
+				}
+				if string(pkt.data) != "mapped" {
+					t.Fatalf("mapped payload = %q", pkt.data)
+				}
+			default:
+				t.Fatal("valid mapped IPv6 datagram was dropped")
 			}
 		})
 	})

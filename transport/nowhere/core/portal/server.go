@@ -127,14 +127,39 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		_ = ln.Close()
 	})
 	defer stop()
+	backoff := time.Duration(0)
 	for {
+		if backoff > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 		conn, err := ln.Accept()
 		if err != nil {
+			if acceptResourceExhausted(err) {
+				if backoff == 0 {
+					backoff = 10 * time.Millisecond
+				} else {
+					backoff *= 2
+				}
+				if backoff > 250*time.Millisecond {
+					backoff = 250 * time.Millisecond
+				}
+				continue
+			}
+			if retryAccept(err) {
+				continue
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
 		}
+		backoff = 0
 		go s.serveTCP(ctx, conn)
 	}
 }
@@ -314,7 +339,7 @@ func (s *Server) serveQUIC(ctx context.Context, conn qio.Conn) {
 }
 
 func (s *Server) serveVectorConn(ctx context.Context, conn qio.Conn, router *dgram.Router, first qio.Stream, br *bufio.Reader) {
-	go s.readAndServe(ctx, router, first, br, true)
+	go s.readAndServe(ctx, router, first, br, true, conn.Context())
 	first = nil
 	br = nil
 	for {
@@ -334,11 +359,11 @@ func (s *Server) serveVectorConn(ctx context.Context, conn qio.Conn, router *dgr
 			_ = conn.CloseWithError(0, "direction")
 			return
 		}
-		go s.readAndServe(ctx, router, st, bufio.NewReader(st), true)
+		go s.readAndServe(ctx, router, st, bufio.NewReader(st), true, conn.Context())
 	}
 }
 
-func (s *Server) readAndServe(ctx context.Context, router *dgram.Router, st qio.Stream, br *bufio.Reader, client bool) {
+func (s *Server) readAndServe(ctx context.Context, router *dgram.Router, st qio.Stream, br *bufio.Reader, client bool, connCtx ...context.Context) {
 	defer st.Close()
 	_ = st.SetReadDeadline(time.Now().Add(s.rt.FlowSetupTimeout))
 	kind, target, ok, err := wire.ReadFlowRequestWithMode(br, s.udpMode)
@@ -351,6 +376,9 @@ func (s *Server) readAndServe(ctx context.Context, router *dgram.Router, st qio.
 		return
 	}
 	rw := &pipe{Reader: br, write: st, closer: st}
+	if len(connCtx) != 0 {
+		rw.connCtx = connCtx[0]
+	}
 	s.serveFlow(ctx, kind, target, rw, router, st.ID(), client)
 }
 
@@ -414,7 +442,7 @@ func (s *Server) serveFlow(ctx context.Context, kind wire.FlowKind, target wire.
 		return
 	}
 	if kind == wire.FlowTCP {
-		flowio.RelaySize(client, peer, s.upload, s.download, s.rt.TCPDataBuf)
+		relayTCP(client, peer, s.upload, s.download, s.rt.TCPDataBuf)
 		return
 	}
 	if router == nil {
@@ -449,12 +477,8 @@ func (s *Server) serveViaEgress(ctx context.Context, kind wire.FlowKind, target 
 	var err error
 	if tlsSlot {
 		st = &tlsStream{Conn: slot.tlsConn, reader: slot.reader}
-		err = wire.WriteFlowRequestWithMode(slot.tlsConn, kind, s.udpMode, target)
 	} else {
 		st, err = slot.conn.OpenStream(setupCtx)
-		if err == nil {
-			err = wire.WriteFlowRequestWithMode(st, kind, s.udpMode, target)
-		}
 	}
 	if err != nil || st == nil {
 		if st != nil {
@@ -475,9 +499,10 @@ func (s *Server) serveViaEgress(ctx context.Context, kind wire.FlowKind, target 
 			router.Unregister(vectorFlow.ID)
 		}
 	}()
-	if kind == wire.FlowUDP && slot.router != nil {
+	if kind == wire.FlowUDP && !tlsSlot && slot.router != nil {
 		// A UDP flow forwarded to a QUIC Egress needs DATAGRAM support on that
-		// connection too. Fail before READY rather than after the target dial.
+		// connection too. Install the route before FlowStart so an immediate
+		// Egress datagram cannot arrive before the route exists.
 		if slot.router.MaxDatagramSize() <= 0 {
 			_ = wire.WriteSetupResult(client, wire.SetupInternalError)
 			_ = client.Close()
@@ -485,12 +510,25 @@ func (s *Server) serveViaEgress(ctx context.Context, kind wire.FlowKind, target 
 		}
 		eid, idErr := wire.UDPFlowID(st.ID(), true)
 		if idErr != nil {
+			// Exhaustion retires only this Egress registration. Do not close
+			// the QUIC connection or any already-established flow.
+			s.reg.drain(slot)
 			_ = wire.WriteSetupResult(client, wire.SetupFlowLimit)
 			_ = client.Close()
 			return
 		}
 		// The Egress may publish its first datagram immediately after READY.
 		egressFlow = slot.router.Register(eid)
+	}
+	if tlsSlot {
+		err = wire.WriteFlowRequestWithMode(slot.tlsConn, kind, s.udpMode, target)
+	} else {
+		err = wire.WriteFlowRequestWithMode(st, kind, s.udpMode, target)
+	}
+	if err != nil {
+		_ = wire.WriteSetupResult(client, wire.SetupDialFailed)
+		_ = client.Close()
+		return
 	}
 	_ = st.SetReadDeadline(time.Now().Add(timeLeft(setupCtx, s.rt.FlowSetupTimeout)))
 	res, err := wire.ReadSetupResult(st)
@@ -517,21 +555,24 @@ func (s *Server) serveViaEgress(ctx context.Context, kind wire.FlowKind, target 
 		return
 	}
 	peer := &pipe{Reader: st, write: st, closer: st}
+	if slot.conn != nil {
+		peer.connCtx = slot.conn.Context()
+	}
 	if kind == wire.FlowTCP {
-		flowio.RelaySize(client, peer, s.upload, s.download, s.rt.TCPDataBuf)
+		relayTCP(client, peer, s.upload, s.download, s.rt.TCPDataBuf)
 		return
 	}
 	switch {
 	case router == nil && slot.router == nil:
-		relayUoTPair(client, peer, s.upload, s.download, s.rt.UDPIdleTimeout)
+		relayUoTPair(client, peer, s.upload, s.download, s.udpMode == wire.UDPSocket, s.rt.UDPIdleTimeout)
 	case router == nil:
-		bridgeUoT(client, slot.router, egressFlow, peer, s.upload, s.download, true, s.rt.UDPIdleTimeout)
+		bridgeUoT(client, slot.router, egressFlow, peer, s.upload, s.download, true, s.udpMode == wire.UDPSocket, s.rt.UDPIdleTimeout)
 		egressFlow = nil
 	case slot.router == nil:
-		bridgeUoT(peer, router, vectorFlow, client, s.upload, s.download, false, s.rt.UDPIdleTimeout)
+		bridgeUoT(peer, router, vectorFlow, client, s.upload, s.download, false, s.udpMode == wire.UDPSocket, s.rt.UDPIdleTimeout)
 		vectorFlow = nil
 	default:
-		bridgeUDP(router, vectorFlow, client, slot.router, egressFlow, peer, s.upload, s.download, s.rt.UDPIdleTimeout)
+		bridgeUDP(router, vectorFlow, client, slot.router, egressFlow, peer, s.upload, s.download, s.udpMode == wire.UDPSocket, s.rt.UDPIdleTimeout)
 		vectorFlow = nil
 		egressFlow = nil
 	}
@@ -594,26 +635,57 @@ func (s *Server) serveEgressConn(ctx context.Context, conn qio.Conn, router *dgr
 	_ = st.Close()
 	st = nil
 	br = nil
-	slot := &egressSlot{conn: conn, router: router, dead: make(chan struct{})}
+	slot := &egressSlot{conn: conn, router: router, dead: make(chan struct{}), drained: make(chan struct{})}
 	s.reg.push(slot)
 	defer func() {
 		s.reg.take(slot, false)
 		slot.close()
 	}()
+	acceptCtx, cancelAccept := context.WithCancel(ctx)
+	defer cancelAccept()
+	type acceptResult struct {
+		stream qio.Stream
+		err    error
+	}
+	accepted := make(chan acceptResult, 1)
+	accept := func() {
+		stream, err := conn.AcceptStream(acceptCtx)
+		accepted <- acceptResult{stream: stream, err: err}
+	}
+	go accept()
 	for {
-		stray, err := conn.AcceptStream(ctx)
-		if err != nil {
+		select {
+		case <-slot.drained:
+			cancelAccept()
+			// Existing flows keep the connection and router alive for the
+			// bounded shutdown window. A peer close ends the wait early.
+			timer := time.NewTimer(s.rt.ShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-conn.Context().Done():
+			case <-ctx.Done():
+			case <-timer.C:
+				_ = conn.CloseWithError(0, "drain timeout")
+			}
 			return
-		}
-		// AcceptStream delivers peer-opened streams. A client bidirectional
-		// stream is a role-direction violation. Unidirectional streams carry
-		// no NW3 messages and are discarded.
-		if stray.ID()&2 == 0 && stray.ID()&1 == 0 {
+		case <-ctx.Done():
+			return
+		case result := <-accepted:
+			if result.err != nil {
+				return
+			}
+			stray := result.stream
+			// AcceptStream delivers peer-opened streams. A client bidirectional
+			// stream is a role-direction violation. Unidirectional streams carry
+			// no NW3 messages and are discarded.
+			if stray.ID()&2 == 0 && stray.ID()&1 == 0 {
+				_ = stray.Close()
+				_ = conn.CloseWithError(0, "direction")
+				return
+			}
 			_ = stray.Close()
-			_ = conn.CloseWithError(0, "direction")
-			return
+			go accept()
 		}
-		_ = stray.Close()
 	}
 }
 
@@ -644,6 +716,9 @@ type pipe struct {
 	io.Reader
 	write  io.Writer
 	closer io.Closer
+	// connCtx is the underlying QUIC connection context, when any. TCP
+	// relays monitor it so carrier loss closes both blocked stream copies.
+	connCtx context.Context
 }
 
 func (p *pipe) Read(b []byte) (int, error)  { return p.Reader.Read(b) }
@@ -663,6 +738,48 @@ func (p *pipe) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return p.Close()
+}
+
+// relayTCP is RelaySize with carrier-lifetime monitoring. qio transports are
+// expected to unblock their streams on close, but monitoring Context also
+// releases adapters that leave a blocked Read parked during connection loss.
+func relayTCP(client *pipe, peer io.ReadWriteCloser, up, down *flowio.Limiter, bufSize int) {
+	monitor := func(ctx context.Context) func() {
+		if ctx == nil || ctx.Done() == nil {
+			return func() {}
+		}
+		stop := context.AfterFunc(ctx, func() {
+			_ = client.Close()
+			_ = peer.Close()
+		})
+		return func() { stop() }
+	}
+	stopClient := monitor(client.connCtx)
+	defer stopClient()
+	var peerCtx context.Context
+	if p, ok := peer.(*pipe); ok {
+		peerCtx = p.connCtx
+	}
+	stopPeer := monitor(peerCtx)
+	defer stopPeer()
+	flowio.RelaySize(client, peer, up, down, bufSize)
+}
+
+// validSocketPacket applies the same addressed-UDP admission check as the
+// Rust UdpTunnelReceiver: a valid target prefix and nonzero port are required,
+// while trailing bytes are the datagram body and are preserved unchanged.
+func validSocketPacket(packet []byte) bool {
+	return wire.ValidTargetPrefix(packet)
+}
+
+func writeUoT(w io.Writer, payload []byte) error {
+	if err := wire.WriteUoT(w, payload); err != nil {
+		return err
+	}
+	if flusher, ok := w.(interface{ Flush() error }); ok {
+		return flusher.Flush()
+	}
+	return nil
 }
 
 // udpIdle is a shared bidirectional inactivity timer. Only successful packet
@@ -782,7 +899,7 @@ func relayUoT(client *pipe, udp net.Conn, up, down *flowio.Limiter, idle time.Du
 				break
 			}
 			_ = down.WaitN(context.Background(), n)
-			if err := wire.WriteUoT(client, buf[:n]); err != nil {
+			if err := writeUoT(client, buf[:n]); err != nil {
 				break
 			}
 			watch.touch()
@@ -864,7 +981,7 @@ func relayQUICUDP(router *dgram.Router, flow *dgram.Flow, client *pipe, udp net.
 // relayUoTPair copies length-prefixed datagrams between two TLS UDP flows.
 // left is the Vector side, so left-to-right is upload and right-to-left is
 // download. Both limiters measure the complete framed body.
-func relayUoTPair(left, right *pipe, up, down *flowio.Limiter, idle time.Duration) {
+func relayUoTPair(left, right *pipe, up, down *flowio.Limiter, socket bool, idle time.Duration) {
 	watch := newUDPIdle(idle, func() {
 		_ = left.Close()
 		_ = right.Close()
@@ -872,7 +989,7 @@ func relayUoTPair(left, right *pipe, up, down *flowio.Limiter, idle time.Duratio
 	defer watch.close()
 	var wg sync.WaitGroup
 	wg.Add(2)
-	copyDir := func(src, dst *pipe, lim *flowio.Limiter) {
+	copyDir := func(src, dst *pipe, lim *flowio.Limiter, fromVector bool) {
 		defer wg.Done()
 		defer src.Close()
 		defer dst.Close()
@@ -883,21 +1000,24 @@ func relayUoTPair(left, right *pipe, up, down *flowio.Limiter, idle time.Duratio
 			if err != nil {
 				return
 			}
+			if socket && fromVector && !validSocketPacket(pkt) {
+				continue
+			}
 			_ = lim.WaitN(context.Background(), len(pkt))
-			if err := wire.WriteUoT(dst, pkt); err != nil {
+			if err := writeUoT(dst, pkt); err != nil {
 				return
 			}
 			watch.touch()
 		}
 	}
-	go copyDir(left, right, up)
-	go copyDir(right, left, down)
+	go copyDir(left, right, up, true)
+	go copyDir(right, left, down, false)
 	wg.Wait()
 }
 
 // bridgeUoT joins one TLS UDP flow to one pre-registered QUIC datagram flow.
 // toQUIC is true when the first pipe is the Vector-facing TLS side.
-func bridgeUoT(tls *pipe, router *dgram.Router, flow *dgram.Flow, quic *pipe, up, down *flowio.Limiter, toQUIC bool, idle time.Duration) {
+func bridgeUoT(tls *pipe, router *dgram.Router, flow *dgram.Flow, quic *pipe, up, down *flowio.Limiter, toQUIC bool, socket bool, idle time.Duration) {
 	if router == nil || flow == nil {
 		return
 	}
@@ -930,6 +1050,9 @@ func bridgeUoT(tls *pipe, router *dgram.Router, flow *dgram.Flow, quic *pipe, up
 				finish()
 				return
 			}
+			if socket && toQUIC && !validSocketPacket(pkt) {
+				continue
+			}
 			lim := up
 			if !toQUIC {
 				lim = down
@@ -960,12 +1083,15 @@ func bridgeUoT(tls *pipe, router *dgram.Router, flow *dgram.Flow, quic *pipe, up
 			if !ok {
 				return
 			}
+			if socket && !toQUIC && !validSocketPacket(pkt) {
+				continue
+			}
 			lim := down
 			if !toQUIC {
 				lim = up
 			}
 			_ = lim.WaitN(context.Background(), len(pkt))
-			if err := wire.WriteUoT(tls, pkt); err != nil {
+			if err := writeUoT(tls, pkt); err != nil {
 				return
 			}
 			watch.touch()
@@ -975,7 +1101,7 @@ func bridgeUoT(tls *pipe, router *dgram.Router, flow *dgram.Flow, quic *pipe, up
 
 // bridgeUDP joins two pre-registered QUIC datagram flows. The left flow is the
 // Vector side: left-to-right is upload and right-to-left is download.
-func bridgeUDP(from *dgram.Router, left *dgram.Flow, fromCtl *pipe, to *dgram.Router, right *dgram.Flow, toCtl *pipe, up, down *flowio.Limiter, idle time.Duration) {
+func bridgeUDP(from *dgram.Router, left *dgram.Flow, fromCtl *pipe, to *dgram.Router, right *dgram.Flow, toCtl *pipe, up, down *flowio.Limiter, socket bool, idle time.Duration) {
 	defer from.CloseFlow(left.ID)
 	defer to.CloseFlow(right.ID)
 	done := make(chan struct{})
@@ -1017,6 +1143,9 @@ func bridgeUDP(from *dgram.Router, left *dgram.Flow, fromCtl *pipe, to *dgram.Ro
 		case pkt, ok := <-left.C:
 			if !ok {
 				return
+			}
+			if socket && !validSocketPacket(pkt) {
+				continue
 			}
 			_ = up.WaitN(context.Background(), len(pkt))
 			if err := to.Send(right.ID, pkt); err != nil {

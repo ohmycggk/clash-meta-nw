@@ -65,6 +65,9 @@ type QIOConn struct {
 	// releasePreAuth lets a Portal connection's receive window grow past
 	// PreAuthConnWindow once AuthFrame succeeds.
 	releasePreAuth func()
+	// gate owns the pre-auth entry and is also retained by client connections
+	// so close can forget them synchronously.
+	gate *preAuthGate
 }
 
 var (
@@ -73,14 +76,15 @@ var (
 )
 
 func NewQIOConn(conn *quic.Conn) *QIOConn {
-	return newQIOConn(conn, nil)
+	return newQIOConn(conn, nil, nil)
 }
 
-func newQIOConn(conn *quic.Conn, releasePreAuth func()) *QIOConn {
+func newQIOConn(conn *quic.Conn, releasePreAuth func(), gate *preAuthGate) *QIOConn {
 	return &QIOConn{
 		conn:           conn,
 		datagrams:      conn.ConnectionState().SupportsDatagrams.Remote,
 		releasePreAuth: releasePreAuth,
+		gate:           gate,
 	}
 }
 
@@ -153,7 +157,13 @@ func (c *QIOConn) MaxDatagramSize() int {
 }
 
 func (c *QIOConn) CloseWithError(code uint64, message string) error {
-	return c.conn.CloseWithError(quic.ApplicationErrorCode(code), message)
+	err := c.conn.CloseWithError(quic.ApplicationErrorCode(code), message)
+	if c.gate != nil && c.conn != nil {
+		// Close first so a concurrent or late ReleasePreAuth observes a
+		// cancelled context and cannot resurrect the forgotten entry.
+		c.gate.forget(c.conn)
+	}
+	return err
 }
 
 func (c *QIOConn) Context() context.Context { return c.conn.Context() }
@@ -248,7 +258,7 @@ func (l *QIOListener) Accept(ctx context.Context) (qio.Conn, error) {
 			gate.forget(conn)
 		})
 	}
-	return newQIOConn(conn, release), nil
+	return newQIOConn(conn, release, l.gate), nil
 }
 
 func (l *QIOListener) Close() error {
@@ -265,16 +275,21 @@ func (l *QIOListener) Close() error {
 // seals the packet socket below QUIC on the host side; the TCP carrier is
 // wrapped inside the vendored stack, so only QUIC needs this. The TLS config
 // already pins TLS 1.3 and ALPN nw3 with session resumption disabled.
+// With the default config, the connection starts at PreAuthConnWindow and
+// Vector.confirmQUIC releases it through QIOConn.ReleasePreAuth after a legal
+// SetupResult. Close and remote cancellation both forget the gate entry.
 func DialNowhereQUIC(ctx context.Context, packetDialer common.PacketDialer, addr string, tlsConfig *tls.Config, quicConfig *quic.Config, keys *morph.Keys, congestionController string, cwnd int) (qio.Conn, error) {
 	if tlsConfig == nil {
 		return nil, errNowhereNilTLS
 	}
+	var gate *preAuthGate
 	if quicConfig == nil {
 		rt, err := nwruntime.Load("", false)
 		if err != nil {
 			return nil, err
 		}
-		quicConfig = nowhereV3QUICConfig(keys != nil, rt, nil)
+		gate = newPreAuthGate()
+		quicConfig = nowhereV3QUICConfig(keys != nil, rt, gate)
 	}
 	dialer := packetDialer
 	if keys != nil {
@@ -287,7 +302,12 @@ func DialNowhereQUIC(ctx context.Context, packetDialer common.PacketDialer, addr
 	if congestionController != "" || cwnd != 0 {
 		common.SetCongestionController(qconn, congestionController, cwnd, "")
 	}
-	return NewQIOConn(qconn), nil
+	var release func()
+	if gate != nil {
+		release = func() { gate.release(qconn) }
+		context.AfterFunc(qconn.Context(), func() { gate.forget(qconn) })
+	}
+	return newQIOConn(qconn, release, gate), nil
 }
 
 // DialNowhereTLS opens the Nowhere 3 TLS-over-TCP carrier towards a Portal.
@@ -363,7 +383,7 @@ func ListenNowhereQUIC(ctx context.Context, packetConn net.PacketConn, tlsConfig
 // opening any stream at all, so the bound must be positive.
 const nowhereV3MaxIncomingStreams = (1 << 32) - 1
 
-// nowhereV3QUICConfig builds the Nowhere 3.6 QUIC transport config from the
+// nowhereV3QUICConfig builds the Nowhere 3.7.1 QUIC transport config from the
 // active runtime memory profile and idle timeout. 0-RTT stays off because the
 // vendored stack binds the TLS exporter of a completed handshake into every
 // authentication frame.

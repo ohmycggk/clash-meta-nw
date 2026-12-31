@@ -480,6 +480,9 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 		count = int(remaining)
 		exhaustedAfter = true
 	}
+	if c.grade == GradeCore {
+		return c.writeCore(p[:count], exhaustedAfter)
+	}
 	bp := bufpool.GetTCP()
 	defer bufpool.PutTCP(bp)
 	scratch := *bp
@@ -491,31 +494,6 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 		}
 		buf := scratch[:chunk]
 		plain := p[written : written+chunk]
-		if c.grade == GradeCore {
-			copy(buf, plain)
-			nextRecord := c.writeRecord
-			if err := nextRecord.apply(c.writeCipher, c.writeOff, buf, false); err != nil {
-				return written, err
-			}
-			n, err := c.Conn.Write(buf)
-			if n == chunk {
-				c.writeRecord = nextRecord
-				c.writeOff += uint64(n)
-				written += n
-				if err != nil {
-					return written, err
-				}
-				continue
-			}
-			if n > 0 {
-				c.writeRecord.advanceSlice(plain[:n])
-				c.writeOff += uint64(n)
-				written += n
-			} else if err == nil {
-				err = io.ErrShortWrite
-			}
-			return written, err
-		}
 		c.writeCipher.xorKeyStream(buf, plain)
 		n, err := c.Conn.Write(buf)
 		if n > 0 {
@@ -537,6 +515,142 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 		return written, c.writeCipher.exhaustedErr()
 	}
 	return written, nil
+}
+
+// writeCore seals a Core Morph TCP write. Complete records whose payloads are
+// skipped are sent as alternating encrypted headers and borrowed plaintext
+// payloads. RecordState advances only over bytes the connection accepted.
+func (c *tcpConn) writeCore(p []byte, exhaustedAfter bool) (int, error) {
+	var scratch []byte
+	var bp *[]byte
+	written := 0
+	defer func() {
+		if scratch != nil {
+			bufpool.PutTCP(bp)
+		}
+	}()
+	for written < len(p) {
+		remaining := p[written:]
+		if c.writeRecord.headerLen == 0 && c.writeRecord.payloadLeft == 0 && len(remaining) >= tlsRecordHeader {
+			if records, total := c.skippedRecordPrefix(remaining); total > 0 {
+				n, err := c.writeCoreRecords(records, total)
+				written += n
+				c.writeOff += uint64(n)
+				if err != nil || n != total {
+					return written, err
+				}
+				if exhaustedAfter && written == len(p) {
+					return written, c.writeCipher.exhaustedErr()
+				}
+				continue
+			}
+		}
+		if scratch == nil {
+			bp = bufpool.GetTCP()
+			scratch = *bp
+		}
+		chunk := len(p) - written
+		if chunk > len(scratch) {
+			chunk = len(scratch)
+		}
+		buf := scratch[:chunk]
+		plain := p[written : written+chunk]
+		copy(buf, plain)
+		nextRecord := c.writeRecord
+		if err := nextRecord.apply(c.writeCipher, c.writeOff, buf, false); err != nil {
+			return written, err
+		}
+		n, err := c.Conn.Write(buf)
+		if n == chunk {
+			c.writeRecord = nextRecord
+			c.writeOff += uint64(n)
+			written += n
+			if err != nil {
+				return written, err
+			}
+			continue
+		}
+		if n > 0 {
+			c.writeRecord.advanceSlice(plain[:n])
+			c.writeOff += uint64(n)
+			written += n
+		} else if err == nil {
+			err = io.ErrShortWrite
+		}
+		return written, err
+	}
+	if exhaustedAfter {
+		return written, c.writeCipher.exhaustedErr()
+	}
+	return written, nil
+}
+
+// skippedRecordPrefix collects at most four complete, skippable TLS records.
+func (c *tcpConn) skippedRecordPrefix(p []byte) ([4][]byte, int) {
+	var records [4][]byte
+	total := 0
+	for i := range records {
+		if len(p) < tlsRecordHeader {
+			break
+		}
+		payloadLen := int(binary.BigEndian.Uint16(p[3:5]))
+		recordLen := tlsRecordHeader + payloadLen
+		if recordLen > len(p) || uint64(recordLen) > c.writeCipher.remaining(c.writeOff)-uint64(total) {
+			break
+		}
+		var state recordState
+		state.advance(p[:tlsRecordHeader])
+		if !state.skipPayload {
+			break
+		}
+		records[i] = p[:recordLen]
+		p = p[recordLen:]
+		total += recordLen
+		if len(p) == 0 {
+			break
+		}
+	}
+	return records, total
+}
+
+func (c *tcpConn) writeCoreRecords(records [4][]byte, total int) (int, error) {
+	count := 0
+	for _, record := range records {
+		if record != nil {
+			count++
+		}
+	}
+	var headers [4][tlsRecordHeader]byte
+	var vector [8][]byte
+	buffers := net.Buffers(vector[:0])
+	offset := c.writeOff
+	for _, record := range records[:count] {
+		header := &headers[len(buffers)/2]
+		copy(header[:], record[:tlsRecordHeader])
+		if err := c.writeCipher.applyAt(offset, header[:]); err != nil {
+			return 0, err
+		}
+		buffers = append(buffers, header[:], record[tlsRecordHeader:])
+		offset += uint64(len(record))
+	}
+	n64, err := buffers.WriteTo(c.Conn)
+	if n64 < 0 || n64 > int64(total) {
+		return 0, io.ErrShortWrite
+	}
+	n := int(n64)
+	accepted := n
+	for _, record := range records[:count] {
+		if accepted < len(record) {
+			c.writeRecord.advanceSlice(record[:accepted])
+			break
+		}
+		c.writeRecord.advanceSlice(record)
+		accepted -= len(record)
+	}
+	if err == nil && n == 0 {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 // silentConn keeps a rejected Morph TCP socket from being drained. Reads fail

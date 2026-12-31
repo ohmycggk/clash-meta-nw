@@ -309,6 +309,21 @@ func TestNowhereV3TCPForwarding(t *testing.T) {
 	testNw3Forwarding(t, client)
 }
 
+// TestNowhereV371TCPEmberForwarding keeps one outbound alive across successive
+// TCP and UDP flows. The TCP outbound enables Ember by default, so later flows
+// can claim authenticated TLS standbys prepared by earlier demand while the
+// vendored Portal continues to serve both flow kinds normally.
+func TestNowhereV371TCPEmberForwarding(t *testing.T) {
+	port := startNw3TestServer(t, nwtransport.NowhereNetTCP, true)
+	client := newNw3TestClient(t, port, nwtransport.NowhereNetTCP, true)
+	for i := 0; i < 4; i++ {
+		testNw3Forwarding(t, client)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close after Ember flows: %v", err)
+	}
+}
+
 // TestNowhereV3TCPForwardingMorphOff is the same pair with Morph explicitly
 // disabled on both ends, which is the escape hatch when a middlebox dislikes
 // the transform.

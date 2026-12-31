@@ -349,7 +349,7 @@ func NewEgress(ctx context.Context, config LC.NowhereEgress, tunnel C.Tunnel, ad
 	if err != nil {
 		return nil, fmt.Errorf("nowhere: egress net: %w", err)
 	}
-	// Validate Nowhere 3.6 runtime env settings here, so a typo fails the
+	// Validate Nowhere 3.7.1 runtime env settings here, so a typo fails the
 	// inbound at config load instead of logging forever from the reconnect loop.
 	if _, err := nwruntime.Load(config.Password, config.Morph && netName == nwtransport.NowhereNetUDP); err != nil {
 		return nil, fmt.Errorf("nowhere: egress runtime: %w", err)

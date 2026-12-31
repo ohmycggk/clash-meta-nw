@@ -120,8 +120,9 @@ func ParseNowhereUDPMode(raw string) (wire.UDPMode, error) {
 	return mode, nil
 }
 
-// NewNw3IPTarget constructs an IP target. IPv4-mapped IPv6 addresses are
-// rejected.
+// NewNw3IPTarget constructs an IP target. The 3.7.1 codec preserves an
+// IPv4-mapped IPv6 address as a 16-byte IPv6 target; host address conversion
+// callers retain their existing explicit Unmap contract.
 func NewNw3IPTarget(addr netip.Addr, port uint16) (Nw3Target, error) {
 	return wire.NewIPTarget(addr, port)
 }
